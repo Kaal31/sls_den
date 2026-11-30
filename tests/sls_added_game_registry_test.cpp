@@ -54,6 +54,23 @@ int main(){
         migrated.Save(root) &&
         std::filesystem::exists(root/"added-games-v3.txt"),
         "version-2 registry upgrades without losing depot metadata");
+  // Explicit binary fixtures reproduce Windows CRLF on every platform.
+  for(const std::string eol : {"\n", "\r\n"}) {
+    std::filesystem::remove(root/"added-games-v3.txt",ec);
+    {std::ofstream old(root/"added-games-v2.txt",std::ios::binary|std::ios::trunc);
+     old<<"SLS-ADDED-GAMES 2"<<eol<<"620 \"Portal 2\" \"legacy-provider\" 1"<<eol<<"621 123456 1"<<eol;}
+    AddedGameRegistry v2;
+    Check(v2.Load(root)&&v2.Find(620)&&v2.Find(620)->metadata.depots.size()==1&&
+          v2.Find(620)->metadata.depots[0].manifest_gid==123456&&
+          v2.Find(620)->metadata.depots[0].declared_manifest_bytes==0&&v2.Save(root),
+          "explicit LF/CRLF V2 migration");
+    {std::ofstream current(root/"added-games-v3.txt",std::ios::binary|std::ios::trunc);
+     current<<"SLS-ADDED-GAMES 3"<<eol<<"620 \"Portal 2\" \"legacy-provider\" 1"<<eol<<"621 123456 1 4096"<<eol;}
+    AddedGameRegistry v3;
+    Check(v3.Load(root)&&v3.Find(620)&&v3.Find(620)->metadata.depots.size()==1&&
+          v3.Find(620)->metadata.depots[0].declared_manifest_bytes==4096,
+          "explicit LF/CRLF V3 load");
+  }
   std::filesystem::remove_all(root,ec);
   std::cout<<"PASS: added-game migration, provenance, persistence and isolation\n";
 }
