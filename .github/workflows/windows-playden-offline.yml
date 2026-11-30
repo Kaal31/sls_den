@@ -1,12 +1,13 @@
 name: Windows Application Build and UI
 on:
   push:
-    branches: [windows-preview]
+    branches: [windows-preview, windows-preview-test]
     paths:
       - 'windows-playden/**'
       - 'src/homebrew/**'
       - 'src/sls/**'
-      - 'tests/sls_playden_handoff_test.cpp'
+      - 'tests/sls_*'
+      - 'CMakeLists.txt'
       - 'src/runtime/**'
       - 'src/platform/**'
       - 'src/app/**'
@@ -38,14 +39,24 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.vcpkg-bincache
-          key: windows-offline-vcpkg-sdl2-opengl-mbedtls-curl-glew-v3
+          key: windows-offline-vcpkg-v4-${{ runner.os }}-${{ hashFiles('.github/workflows/windows-playden-offline.yml', 'CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            windows-offline-vcpkg-v4-${{ runner.os }}-
+            windows-offline-vcpkg-sdl2-opengl-mbedtls-curl-glew-v3
+      - uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.vcpkg-downloads
+          key: windows-vcpkg-downloads-${{ runner.os }}-${{ hashFiles('.github/workflows/windows-playden-offline.yml', 'CMakeLists.txt', 'cmake/**') }}
+          restore-keys: windows-vcpkg-downloads-${{ runner.os }}-
       - name: Install Windows GUI and crypto dependencies
         shell: pwsh
         env:
           VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-bincache,readwrite
+          VCPKG_DOWNLOADS: ${{ github.workspace }}/.vcpkg-downloads
         run: |
-          New-Item -ItemType Directory -Force .vcpkg-bincache | Out-Null
+          New-Item -ItemType Directory -Force .vcpkg-bincache, .vcpkg-downloads | Out-Null
           C:\vcpkg\vcpkg.exe install sdl2:x64-windows opengl-registry:x64-windows mbedtls:x64-windows curl[websockets]:x64-windows glew:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg dependency install failed' }
       - name: Configure Windows UI previews and shared host target
         shell: pwsh
         run: |
@@ -62,57 +73,229 @@ jobs:
         run: |
           cmake --build build/windows-offline --target playden-windows-offline playden-windows-online --parallel 3 2>&1 | Tee-Object windows-playden/offline-compile.log
           if ($LASTEXITCODE -ne 0) { throw "Windows offline Playden compile/link failed" }
-      - name: Test SLS to Playden authorization and manifest handoff
+      - name: Build and test sls_playden_handoff_test
+        id: sls_playden_handoff_test
+        continue-on-error: true
         shell: pwsh
         run: |
-          cmake --build build/windows-offline --target sls_playden_handoff_test --parallel 3
-          if ($LASTEXITCODE -ne 0) { throw "SLS handoff fixture compilation failed" }
-          & build/windows-offline/sls_playden_handoff_test.exe
-          if ($LASTEXITCODE -ne 0) { throw "SLS to Playden handoff contract failed" }
-          cmake --build build/windows-offline --target sls_install_job_queue_test --parallel 3
-          if ($LASTEXITCODE -ne 0) { throw "SLS installation lifecycle fixture compilation failed" }
-          & build/windows-offline/sls_install_job_queue_test.exe
-          if ($LASTEXITCODE -ne 0) { throw "SLS installation lifecycle integration failed" }
-          cmake --build build/windows-offline --target sls_zip_inflate_test --parallel 3
-          if ($LASTEXITCODE -ne 0) { throw "SLS ZIP DEFLATE fixture compilation failed" }
-          & build/windows-offline/sls_zip_inflate_test.exe
-          if ($LASTEXITCODE -ne 0) { throw "SLS ZIP DEFLATE integrity or provider discovery regression" }
-      - name: Smoke-test native simulation process
-        shell: pwsh
-        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logs = Join-Path $env:GITHUB_WORKSPACE 'windows-playden/cli-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
           $env:PATH = "C:\vcpkg\installed\x64-windows\bin;" + $env:PATH
-          $exe = (Resolve-Path "build/windows-offline/playden-windows-offline.exe").Path
-          function Invoke-BoundedTest([string] $label, [string[]] $arguments, [int] $maxSeconds = 120) {
-            Write-Host "::group::TEST $label (timeout ${maxSeconds}s)"
-            $out = Join-Path $env:RUNNER_TEMP ("lua-den-" + $label + ".stdout.log")
-            $err = Join-Path $env:RUNNER_TEMP ("lua-den-" + $label + ".stderr.log")
-            $process = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
-            try {
-              if (-not $process.WaitForExit($maxSeconds * 1000)) {
-                Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-                throw "TIMEOUT: $label did not finish within ${maxSeconds}s"
-              }
-              $process.WaitForExit()
-              if ($process.ExitCode -ne 0) {
-                throw "FAILED: $label exited with code $($process.ExitCode)"
-              }
-            } finally {
-              if (Test-Path $out) { Get-Content $out }
-              if (Test-Path $err) { Get-Content $err }
-              $startup = Join-Path (Split-Path $exe -Parent) "sls-den-startup.log"
-              if (Test-Path $startup) {
-                Write-Host "Last 60 startup log lines for $label"
-                Get-Content $startup -Tail 60
-              }
-              Write-Host "::endgroup::"
+          cmake --build build/windows-offline --target sls_playden_handoff_test --parallel 3 2>&1 | Tee-Object (Join-Path $logs 'sls_playden_handoff_test.compile.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Compilation failed: sls_playden_handoff_test' }
+          $exe = (Resolve-Path 'build/windows-offline/sls_playden_handoff_test.exe').Path
+          $out = Join-Path $logs 'sls_playden_handoff_test.stdout.log'
+          $err = Join-Path $logs 'sls_playden_handoff_test.stderr.log'
+          $startup = Join-Path (Split-Path $exe -Parent) 'sls-den-startup.log'
+          if (Test-Path $startup) { Remove-Item $startup -Force }
+          $params = @{ FilePath = $exe; PassThru = $true; NoNewWindow = $true; RedirectStandardOutput = $out; RedirectStandardError = $err }
+          $p = Start-Process @params
+          try {
+            if (-not $p.WaitForExit(120000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw 'TIMEOUT: sls_playden_handoff_test'
             }
-            Write-Host "PASS: $label"
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { throw "FAILED: sls_playden_handoff_test, exit $($p.ExitCode)" }
+          } finally {
+            if (Test-Path $out) { Get-Content $out }
+            if (Test-Path $err) { Get-Content $err }
+            if (Test-Path $startup) { Copy-Item $startup (Join-Path $logs 'sls_playden_handoff_test.startup.log'); Get-Content $startup -Tail 60 }
           }
-          Invoke-BoundedTest "default" @("--self-test")
-          Invoke-BoundedTest "first-run" @("--scenario", "first-run", "--self-test")
-          Invoke-BoundedTest "offline" @("--scenario", "offline", "--self-test")
-          Invoke-BoundedTest "navigation" @("--navigation-self-test", "--self-test") 180
+          Write-Host 'PASS: sls_playden_handoff_test'
+      - name: Build and test sls_install_job_queue_test
+        id: sls_install_job_queue_test
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logs = Join-Path $env:GITHUB_WORKSPACE 'windows-playden/cli-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $env:PATH = "C:\vcpkg\installed\x64-windows\bin;" + $env:PATH
+          cmake --build build/windows-offline --target sls_install_job_queue_test --parallel 3 2>&1 | Tee-Object (Join-Path $logs 'sls_install_job_queue_test.compile.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Compilation failed: sls_install_job_queue_test' }
+          $exe = (Resolve-Path 'build/windows-offline/sls_install_job_queue_test.exe').Path
+          $out = Join-Path $logs 'sls_install_job_queue_test.stdout.log'
+          $err = Join-Path $logs 'sls_install_job_queue_test.stderr.log'
+          $startup = Join-Path (Split-Path $exe -Parent) 'sls-den-startup.log'
+          if (Test-Path $startup) { Remove-Item $startup -Force }
+          $params = @{ FilePath = $exe; PassThru = $true; NoNewWindow = $true; RedirectStandardOutput = $out; RedirectStandardError = $err }
+          $p = Start-Process @params
+          try {
+            if (-not $p.WaitForExit(120000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw 'TIMEOUT: sls_install_job_queue_test'
+            }
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { throw "FAILED: sls_install_job_queue_test, exit $($p.ExitCode)" }
+          } finally {
+            if (Test-Path $out) { Get-Content $out }
+            if (Test-Path $err) { Get-Content $err }
+            if (Test-Path $startup) { Copy-Item $startup (Join-Path $logs 'sls_install_job_queue_test.startup.log'); Get-Content $startup -Tail 60 }
+          }
+          Write-Host 'PASS: sls_install_job_queue_test'
+      - name: Build and test sls_zip_inflate_test
+        id: sls_zip_inflate_test
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logs = Join-Path $env:GITHUB_WORKSPACE 'windows-playden/cli-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $env:PATH = "C:\vcpkg\installed\x64-windows\bin;" + $env:PATH
+          cmake --build build/windows-offline --target sls_zip_inflate_test --parallel 3 2>&1 | Tee-Object (Join-Path $logs 'sls_zip_inflate_test.compile.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Compilation failed: sls_zip_inflate_test' }
+          $exe = (Resolve-Path 'build/windows-offline/sls_zip_inflate_test.exe').Path
+          $out = Join-Path $logs 'sls_zip_inflate_test.stdout.log'
+          $err = Join-Path $logs 'sls_zip_inflate_test.stderr.log'
+          $startup = Join-Path (Split-Path $exe -Parent) 'sls-den-startup.log'
+          if (Test-Path $startup) { Remove-Item $startup -Force }
+          $params = @{ FilePath = $exe; PassThru = $true; NoNewWindow = $true; RedirectStandardOutput = $out; RedirectStandardError = $err }
+          $p = Start-Process @params
+          try {
+            if (-not $p.WaitForExit(120000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw 'TIMEOUT: sls_zip_inflate_test'
+            }
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { throw "FAILED: sls_zip_inflate_test, exit $($p.ExitCode)" }
+          } finally {
+            if (Test-Path $out) { Get-Content $out }
+            if (Test-Path $err) { Get-Content $err }
+            if (Test-Path $startup) { Copy-Item $startup (Join-Path $logs 'sls_zip_inflate_test.startup.log'); Get-Content $startup -Tail 60 }
+          }
+          Write-Host 'PASS: sls_zip_inflate_test'
+      - name: Offline CLI default
+        id: offline_default
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logs = Join-Path $env:GITHUB_WORKSPACE 'windows-playden/cli-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $env:PATH = "C:\vcpkg\installed\x64-windows\bin;" + $env:PATH
+          $exe = (Resolve-Path 'build/windows-offline/playden-windows-offline.exe').Path
+          $out = Join-Path $logs 'offline_default.stdout.log'
+          $err = Join-Path $logs 'offline_default.stderr.log'
+          $startup = Join-Path (Split-Path $exe -Parent) 'sls-den-startup.log'
+          if (Test-Path $startup) { Remove-Item $startup -Force }
+          $params = @{ FilePath = $exe; PassThru = $true; NoNewWindow = $true; RedirectStandardOutput = $out; RedirectStandardError = $err }
+          $params.ArgumentList = @('--self-test')
+          $p = Start-Process @params
+          try {
+            if (-not $p.WaitForExit(120000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw 'TIMEOUT: offline_default'
+            }
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { throw "FAILED: offline_default, exit $($p.ExitCode)" }
+          } finally {
+            if (Test-Path $out) { Get-Content $out }
+            if (Test-Path $err) { Get-Content $err }
+            if (Test-Path $startup) { Copy-Item $startup (Join-Path $logs 'offline_default.startup.log'); Get-Content $startup -Tail 60 }
+          }
+          Write-Host 'PASS: offline_default'
+      - name: Offline CLI first_run
+        id: offline_first_run
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logs = Join-Path $env:GITHUB_WORKSPACE 'windows-playden/cli-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $env:PATH = "C:\vcpkg\installed\x64-windows\bin;" + $env:PATH
+          $exe = (Resolve-Path 'build/windows-offline/playden-windows-offline.exe').Path
+          $out = Join-Path $logs 'offline_first_run.stdout.log'
+          $err = Join-Path $logs 'offline_first_run.stderr.log'
+          $startup = Join-Path (Split-Path $exe -Parent) 'sls-den-startup.log'
+          if (Test-Path $startup) { Remove-Item $startup -Force }
+          $params = @{ FilePath = $exe; PassThru = $true; NoNewWindow = $true; RedirectStandardOutput = $out; RedirectStandardError = $err }
+          $params.ArgumentList = @('--scenario', 'first-run', '--self-test')
+          $p = Start-Process @params
+          try {
+            if (-not $p.WaitForExit(120000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw 'TIMEOUT: offline_first_run'
+            }
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { throw "FAILED: offline_first_run, exit $($p.ExitCode)" }
+          } finally {
+            if (Test-Path $out) { Get-Content $out }
+            if (Test-Path $err) { Get-Content $err }
+            if (Test-Path $startup) { Copy-Item $startup (Join-Path $logs 'offline_first_run.startup.log'); Get-Content $startup -Tail 60 }
+          }
+          Write-Host 'PASS: offline_first_run'
+      - name: Offline CLI offline
+        id: offline_offline
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logs = Join-Path $env:GITHUB_WORKSPACE 'windows-playden/cli-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $env:PATH = "C:\vcpkg\installed\x64-windows\bin;" + $env:PATH
+          $exe = (Resolve-Path 'build/windows-offline/playden-windows-offline.exe').Path
+          $out = Join-Path $logs 'offline_offline.stdout.log'
+          $err = Join-Path $logs 'offline_offline.stderr.log'
+          $startup = Join-Path (Split-Path $exe -Parent) 'sls-den-startup.log'
+          if (Test-Path $startup) { Remove-Item $startup -Force }
+          $params = @{ FilePath = $exe; PassThru = $true; NoNewWindow = $true; RedirectStandardOutput = $out; RedirectStandardError = $err }
+          $params.ArgumentList = @('--scenario', 'offline', '--self-test')
+          $p = Start-Process @params
+          try {
+            if (-not $p.WaitForExit(120000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw 'TIMEOUT: offline_offline'
+            }
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { throw "FAILED: offline_offline, exit $($p.ExitCode)" }
+          } finally {
+            if (Test-Path $out) { Get-Content $out }
+            if (Test-Path $err) { Get-Content $err }
+            if (Test-Path $startup) { Copy-Item $startup (Join-Path $logs 'offline_offline.startup.log'); Get-Content $startup -Tail 60 }
+          }
+          Write-Host 'PASS: offline_offline'
+      - name: Offline CLI navigation
+        id: offline_navigation
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logs = Join-Path $env:GITHUB_WORKSPACE 'windows-playden/cli-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $env:PATH = "C:\vcpkg\installed\x64-windows\bin;" + $env:PATH
+          $exe = (Resolve-Path 'build/windows-offline/playden-windows-offline.exe').Path
+          $out = Join-Path $logs 'offline_navigation.stdout.log'
+          $err = Join-Path $logs 'offline_navigation.stderr.log'
+          $startup = Join-Path (Split-Path $exe -Parent) 'sls-den-startup.log'
+          if (Test-Path $startup) { Remove-Item $startup -Force }
+          $params = @{ FilePath = $exe; PassThru = $true; NoNewWindow = $true; RedirectStandardOutput = $out; RedirectStandardError = $err }
+          $params.ArgumentList = @('--navigation-self-test', '--self-test')
+          $p = Start-Process @params
+          try {
+            if (-not $p.WaitForExit(180000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw 'TIMEOUT: offline_navigation'
+            }
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { throw "FAILED: offline_navigation, exit $($p.ExitCode)" }
+          } finally {
+            if (Test-Path $out) { Get-Content $out }
+            if (Test-Path $err) { Get-Content $err }
+            if (Test-Path $startup) { Copy-Item $startup (Join-Path $logs 'offline_navigation.startup.log'); Get-Content $startup -Tail 60 }
+          }
+          Write-Host 'PASS: offline_navigation'
       - name: Bundle offline Playden simulation
+        id: bundle_offline
+        continue-on-error: true
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force windows-playden/offline-dist | Out-Null
@@ -132,6 +315,8 @@ jobs:
           No Steam login, downloads, or game installation.
           "@ | Set-Content windows-playden/offline-dist/README.txt
       - name: Bundle opt-in public Steam Store online preview
+        id: bundle_online
+        continue-on-error: true
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force windows-playden/online-dist | Out-Null
@@ -147,10 +332,9 @@ jobs:
           HTTPS lookup failures leave existing simulated library and other results alone.
           Extract all files together and run playden-windows-online.exe.
           "@ | Set-Content windows-playden/online-dist/README.txt
-          $env:PATH = "windows-playden/online-dist;C:\vcpkg\installed\x64-windows\bin;" + $env:PATH
-          & build/windows-offline/playden-windows-online.exe --self-test
-          if ($LASTEXITCODE -ne 0) { throw "Windows online preview self-test failed" }
       - name: Verify packaged offline dependencies and UI assets
+        id: package_assets
+        continue-on-error: true
         shell: pwsh
         run: |
           $dir = "windows-playden/offline-dist"
@@ -173,6 +357,8 @@ jobs:
           Write-Host "Offline simulation has native curl linkage; network operations remain disabled by the host."
           Write-Host "Packaged offline UI assets verified"
       - name: Run packaged app in Unicode-named Windows directory
+        id: unicode_package
+        continue-on-error: true
         shell: pwsh
         run: |
           $source = (Resolve-Path "windows-playden/offline-dist").Path
@@ -190,20 +376,16 @@ jobs:
           }
           $log = Join-Path $destination "sls-den-startup.log"
           if (-not (Test-Path $log)) { throw "Packaged executable did not create startup log" }
+          New-Item -ItemType Directory -Force windows-playden/cli-logs | Out-Null
+          Copy-Item $log windows-playden/cli-logs/unicode-package.startup.log
           $text = Get-Content $log -Raw -Encoding utf8
           if ($text -notmatch "Packaged renderer font files verified" -or $text -notmatch "Simulation self-test passed") {
             throw "Missing expected Unicode package asset and simulation validation milestones"
           }
           Write-Host "PASS: packaged renderer resources and model initialize from Unicode folder"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: playden-windows-real-ui-offline
-          path: windows-playden/offline-dist/**
-      - uses: actions/upload-artifact@v4
-        with:
-          name: playden-windows-public-store-online
-          path: windows-playden/online-dist/**
       - name: Compile full shared Playden host (portability gate)
+        id: full_host_build
+        continue-on-error: true
         shell: pwsh
         run: |
           # Same configured toolchain and cached dependencies as the UI build.
@@ -214,27 +396,219 @@ jobs:
             throw "Shared host compile failed; inspect full-host-build.log for the next portability error"
           }
       - name: Smoke-test shared Playden host entrypoint
+        id: host_cli
+        continue-on-error: true
         shell: pwsh
         run: |
-          $env:PATH = "C:\\vcpkg\\installed\\x64-windows\\bin;" + $env:PATH
-          $exe = (Resolve-Path "build/windows-offline/playden-homebrew.exe").Path
-          $helpText = & $exe --help 2>&1 | Out-String
-          if ($LASTEXITCODE -ne 0 -or $helpText -notmatch "usage:") {
-            throw "Shared Playden host startup/CLI test failed"
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logs = Join-Path $env:GITHUB_WORKSPACE 'windows-playden/cli-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $env:PATH = "C:\vcpkg\installed\x64-windows\bin;" + $env:PATH
+          $exe = (Resolve-Path 'build/windows-offline/playden-homebrew.exe').Path
+          $out = Join-Path $logs 'host_cli.stdout.log'
+          $err = Join-Path $logs 'host_cli.stderr.log'
+          $startup = Join-Path (Split-Path $exe -Parent) 'sls-den-startup.log'
+          if (Test-Path $startup) { Remove-Item $startup -Force }
+          $params = @{ FilePath = $exe; PassThru = $true; NoNewWindow = $true; RedirectStandardOutput = $out; RedirectStandardError = $err }
+          $params.ArgumentList = @('--help')
+          $p = Start-Process @params
+          try {
+            if (-not $p.WaitForExit(120000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw 'TIMEOUT: host_cli'
+            }
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { throw "FAILED: host_cli, exit $($p.ExitCode)" }
+            if (((Get-Content $out,$err) -join "`n") -notmatch 'usage:') { throw 'Missing CLI usage output' }
+          } finally {
+            if (Test-Path $out) { Get-Content $out }
+            if (Test-Path $err) { Get-Content $err }
+            if (Test-Path $startup) { Copy-Item $startup (Join-Path $logs 'host_cli.startup.log'); Get-Content $startup -Tail 60 }
           }
-          Write-Host "PASS: shared Playden host executable starts and parses CLI"
-      - name: Verify online preview simulation states
+          Write-Host 'PASS: host_cli'
+      - name: Online CLI default
+        id: online_default
+        continue-on-error: true
         shell: pwsh
         run: |
-          $env:PATH = "C:\\vcpkg\\installed\\x64-windows\\bin;" + $env:PATH
-          $exe = (Resolve-Path "build/windows-offline/playden-windows-online.exe").Path
-          foreach ($scenario in @("first-run", "offline")) {
-            & $exe --scenario $scenario --self-test
-            if ($LASTEXITCODE -ne 0) { throw "Online preview simulation failed scenario $scenario" }
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logs = Join-Path $env:GITHUB_WORKSPACE 'windows-playden/cli-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $env:PATH = "C:\vcpkg\installed\x64-windows\bin;" + $env:PATH
+          $exe = (Resolve-Path 'build/windows-offline/playden-windows-online.exe').Path
+          $out = Join-Path $logs 'online_default.stdout.log'
+          $err = Join-Path $logs 'online_default.stderr.log'
+          $startup = Join-Path (Split-Path $exe -Parent) 'sls-den-startup.log'
+          if (Test-Path $startup) { Remove-Item $startup -Force }
+          $params = @{ FilePath = $exe; PassThru = $true; NoNewWindow = $true; RedirectStandardOutput = $out; RedirectStandardError = $err }
+          $params.ArgumentList = @('--self-test')
+          $p = Start-Process @params
+          try {
+            if (-not $p.WaitForExit(120000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw 'TIMEOUT: online_default'
+            }
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { throw "FAILED: online_default, exit $($p.ExitCode)" }
+          } finally {
+            if (Test-Path $out) { Get-Content $out }
+            if (Test-Path $err) { Get-Content $err }
+            if (Test-Path $startup) { Copy-Item $startup (Join-Path $logs 'online_default.startup.log'); Get-Content $startup -Tail 60 }
           }
-          & $exe --navigation-self-test --self-test
-          if ($LASTEXITCODE -ne 0) { throw "Online preview navigation self-test failed" }
-          Write-Host "PASS: public Store preview offline-safe simulation and navigation"
+          Write-Host 'PASS: online_default'
+      - name: Online CLI first_run
+        id: online_first_run
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logs = Join-Path $env:GITHUB_WORKSPACE 'windows-playden/cli-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $env:PATH = "C:\vcpkg\installed\x64-windows\bin;" + $env:PATH
+          $exe = (Resolve-Path 'build/windows-offline/playden-windows-online.exe').Path
+          $out = Join-Path $logs 'online_first_run.stdout.log'
+          $err = Join-Path $logs 'online_first_run.stderr.log'
+          $startup = Join-Path (Split-Path $exe -Parent) 'sls-den-startup.log'
+          if (Test-Path $startup) { Remove-Item $startup -Force }
+          $params = @{ FilePath = $exe; PassThru = $true; NoNewWindow = $true; RedirectStandardOutput = $out; RedirectStandardError = $err }
+          $params.ArgumentList = @('--scenario', 'first-run', '--self-test')
+          $p = Start-Process @params
+          try {
+            if (-not $p.WaitForExit(120000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw 'TIMEOUT: online_first_run'
+            }
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { throw "FAILED: online_first_run, exit $($p.ExitCode)" }
+          } finally {
+            if (Test-Path $out) { Get-Content $out }
+            if (Test-Path $err) { Get-Content $err }
+            if (Test-Path $startup) { Copy-Item $startup (Join-Path $logs 'online_first_run.startup.log'); Get-Content $startup -Tail 60 }
+          }
+          Write-Host 'PASS: online_first_run'
+      - name: Online CLI offline
+        id: online_offline
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logs = Join-Path $env:GITHUB_WORKSPACE 'windows-playden/cli-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $env:PATH = "C:\vcpkg\installed\x64-windows\bin;" + $env:PATH
+          $exe = (Resolve-Path 'build/windows-offline/playden-windows-online.exe').Path
+          $out = Join-Path $logs 'online_offline.stdout.log'
+          $err = Join-Path $logs 'online_offline.stderr.log'
+          $startup = Join-Path (Split-Path $exe -Parent) 'sls-den-startup.log'
+          if (Test-Path $startup) { Remove-Item $startup -Force }
+          $params = @{ FilePath = $exe; PassThru = $true; NoNewWindow = $true; RedirectStandardOutput = $out; RedirectStandardError = $err }
+          $params.ArgumentList = @('--scenario', 'offline', '--self-test')
+          $p = Start-Process @params
+          try {
+            if (-not $p.WaitForExit(120000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw 'TIMEOUT: online_offline'
+            }
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { throw "FAILED: online_offline, exit $($p.ExitCode)" }
+          } finally {
+            if (Test-Path $out) { Get-Content $out }
+            if (Test-Path $err) { Get-Content $err }
+            if (Test-Path $startup) { Copy-Item $startup (Join-Path $logs 'online_offline.startup.log'); Get-Content $startup -Tail 60 }
+          }
+          Write-Host 'PASS: online_offline'
+      - name: Online CLI navigation
+        id: online_navigation
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logs = Join-Path $env:GITHUB_WORKSPACE 'windows-playden/cli-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $env:PATH = "C:\vcpkg\installed\x64-windows\bin;" + $env:PATH
+          $exe = (Resolve-Path 'build/windows-offline/playden-windows-online.exe').Path
+          $out = Join-Path $logs 'online_navigation.stdout.log'
+          $err = Join-Path $logs 'online_navigation.stderr.log'
+          $startup = Join-Path (Split-Path $exe -Parent) 'sls-den-startup.log'
+          if (Test-Path $startup) { Remove-Item $startup -Force }
+          $params = @{ FilePath = $exe; PassThru = $true; NoNewWindow = $true; RedirectStandardOutput = $out; RedirectStandardError = $err }
+          $params.ArgumentList = @('--navigation-self-test', '--self-test')
+          $p = Start-Process @params
+          try {
+            if (-not $p.WaitForExit(180000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw 'TIMEOUT: online_navigation'
+            }
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { throw "FAILED: online_navigation, exit $($p.ExitCode)" }
+          } finally {
+            if (Test-Path $out) { Get-Content $out }
+            if (Test-Path $err) { Get-Content $err }
+            if (Test-Path $startup) { Copy-Item $startup (Join-Path $logs 'online_navigation.startup.log'); Get-Content $startup -Tail 60 }
+          }
+          Write-Host 'PASS: online_navigation'
+      - name: Aggregate Windows validation results
+        if: always()
+        shell: pwsh
+        env:
+          RESULT_SLS_PLAYDEN_HANDOFF_TEST: ${{ steps.sls_playden_handoff_test.outcome }}
+          RESULT_SLS_INSTALL_JOB_QUEUE_TEST: ${{ steps.sls_install_job_queue_test.outcome }}
+          RESULT_SLS_ZIP_INFLATE_TEST: ${{ steps.sls_zip_inflate_test.outcome }}
+          RESULT_OFFLINE_DEFAULT: ${{ steps.offline_default.outcome }}
+          RESULT_OFFLINE_FIRST_RUN: ${{ steps.offline_first_run.outcome }}
+          RESULT_OFFLINE_OFFLINE: ${{ steps.offline_offline.outcome }}
+          RESULT_OFFLINE_NAVIGATION: ${{ steps.offline_navigation.outcome }}
+          RESULT_ONLINE_DEFAULT: ${{ steps.online_default.outcome }}
+          RESULT_ONLINE_FIRST_RUN: ${{ steps.online_first_run.outcome }}
+          RESULT_ONLINE_OFFLINE: ${{ steps.online_offline.outcome }}
+          RESULT_ONLINE_NAVIGATION: ${{ steps.online_navigation.outcome }}
+          RESULT_BUNDLE_OFFLINE: ${{ steps.bundle_offline.outcome }}
+          RESULT_BUNDLE_ONLINE: ${{ steps.bundle_online.outcome }}
+          RESULT_PACKAGE_ASSETS: ${{ steps.package_assets.outcome }}
+          RESULT_UNICODE_PACKAGE: ${{ steps.unicode_package.outcome }}
+          RESULT_FULL_HOST_BUILD: ${{ steps.full_host_build.outcome }}
+          RESULT_HOST_CLI: ${{ steps.host_cli.outcome }}
+        run: |
+          $logs = Join-Path $env:GITHUB_WORKSPACE 'windows-playden/cli-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $results = @(
+            [pscustomobject]@{ Test = 'sls_playden_handoff_test'; Result = $env:RESULT_SLS_PLAYDEN_HANDOFF_TEST }
+            [pscustomobject]@{ Test = 'sls_install_job_queue_test'; Result = $env:RESULT_SLS_INSTALL_JOB_QUEUE_TEST }
+            [pscustomobject]@{ Test = 'sls_zip_inflate_test'; Result = $env:RESULT_SLS_ZIP_INFLATE_TEST }
+            [pscustomobject]@{ Test = 'offline_default'; Result = $env:RESULT_OFFLINE_DEFAULT }
+            [pscustomobject]@{ Test = 'offline_first_run'; Result = $env:RESULT_OFFLINE_FIRST_RUN }
+            [pscustomobject]@{ Test = 'offline_offline'; Result = $env:RESULT_OFFLINE_OFFLINE }
+            [pscustomobject]@{ Test = 'offline_navigation'; Result = $env:RESULT_OFFLINE_NAVIGATION }
+            [pscustomobject]@{ Test = 'online_default'; Result = $env:RESULT_ONLINE_DEFAULT }
+            [pscustomobject]@{ Test = 'online_first_run'; Result = $env:RESULT_ONLINE_FIRST_RUN }
+            [pscustomobject]@{ Test = 'online_offline'; Result = $env:RESULT_ONLINE_OFFLINE }
+            [pscustomobject]@{ Test = 'online_navigation'; Result = $env:RESULT_ONLINE_NAVIGATION }
+            [pscustomobject]@{ Test = 'bundle_offline'; Result = $env:RESULT_BUNDLE_OFFLINE }
+            [pscustomobject]@{ Test = 'bundle_online'; Result = $env:RESULT_BUNDLE_ONLINE }
+            [pscustomobject]@{ Test = 'package_assets'; Result = $env:RESULT_PACKAGE_ASSETS }
+            [pscustomobject]@{ Test = 'unicode_package'; Result = $env:RESULT_UNICODE_PACKAGE }
+            [pscustomobject]@{ Test = 'full_host_build'; Result = $env:RESULT_FULL_HOST_BUILD }
+            [pscustomobject]@{ Test = 'host_cli'; Result = $env:RESULT_HOST_CLI }
+          )
+          $results | ConvertTo-Json | Set-Content (Join-Path $logs 'results.json')
+          '## Windows application validation' | Add-Content $env:GITHUB_STEP_SUMMARY
+          '| Test | Result |' | Add-Content $env:GITHUB_STEP_SUMMARY
+          '| --- | --- |' | Add-Content $env:GITHUB_STEP_SUMMARY
+          foreach ($r in $results) { "| $($r.Test) | $($r.Result) |" | Add-Content $env:GITHUB_STEP_SUMMARY }
+          $results | Format-Table
+          if (@($results | Where-Object Result -ne 'success').Count -gt 0) { throw 'Windows validation incomplete or failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: playden-windows-real-ui-offline
+          path: windows-playden/offline-dist/**
+      - uses: actions/upload-artifact@v4
+        with:
+          name: playden-windows-public-store-online
+          path: windows-playden/online-dist/**
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -243,3 +617,5 @@ jobs:
             windows-playden/offline-*.log
             windows-playden/full-host-build.log
             windows-playden/offline-dll-dependencies.txt
+            windows-playden/windows-posix-audit.log
+            windows-playden/cli-logs/**
