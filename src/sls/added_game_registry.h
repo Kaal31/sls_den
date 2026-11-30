@@ -113,8 +113,10 @@ public:
       return true;
     }
     std::string header;
-    if(!std::getline(in,header) ||
-       header!=(v3?"SLS-ADDED-GAMES 3":"SLS-ADDED-GAMES 2"))return false;
+    if(!std::getline(in,header))return false;
+    // Binary input preserves the CR in Windows CRLF line endings.
+    if(!header.empty() && header.back()=='\r')header.pop_back();
+    if(header!=(v3?"SLS-ADDED-GAMES 3":"SLS-ADDED-GAMES 2"))return false;
     while(true) {
       in>>std::ws;
       if(in.eof())break;
