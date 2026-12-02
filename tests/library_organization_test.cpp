@@ -1,4 +1,5 @@
 #include "library/organization.h"
+#include "library/query.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -547,6 +548,110 @@ void MergePastTheLimitsKeepsTheNewestFile() {
 
 }  // namespace
 
+
+void SyntheticLibraryFilterFixtures() {
+  TemporaryDirectory directory;
+  playden::Storage storage(directory.path());
+  playden::OrganizationStore store(storage);
+  const auto imported = kLocalGame;
+  const auto imported_street =
+      playden::GameId::Local("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+  const std::vector<playden::GameSummary> library = {
+      {SteamId(10), "Portal", "", "A description mentioning Straße", "Valve"},
+      {SteamId(20), "Portal 2", "", "", "Valve"},
+      {imported, "portal", "", "", "Indie Studio"},
+      {imported_street, "Straße", "", "", "Example", std::nullopt, std::nullopt, std::nullopt, true},
+      {SteamId(10), "Later Duplicate Should Be Ignored", "", "", "Other"},
+      {SteamId(0), "Invalid", "", "", "X"},
+      {SteamId(30), "Hidden Title", "", "", "Studio"},
+      {SteamId(40), "Unplayable", "", "", "Studio"},
+  };
+
+  playden::OrganizationSnapshot snapshot;
+  snapshot.favorites = {SteamId(10), imported, imported_street, SteamId(40)};
+  snapshot.favorites.insert(SteamId(10));  // duplicate insert is a no-op
+  snapshot.hidden = {SteamId(30)};
+  snapshot.filters = {"compat-playable", "hide-demos"};
+  snapshot.ratings = {
+      {SteamId(10), playden::CompatibilityRating::kWorks},
+      {imported, playden::CompatibilityRating::kPlayable},
+      {imported_street, playden::CompatibilityRating::kBroken},
+      {SteamId(40), playden::CompatibilityRating::kBroken},
+  };
+  snapshot.scope = "favorites";
+  snapshot.sort = "name";
+  snapshot.query = "PORTAL";
+  Check(snapshot.favorites.size() == 4, "duplicate favorite insert does not add a second record");
+  Check(playden::OrganizationSnapshotIsValid(snapshot),
+        "favorites, combined filters, and mixed-store identities are valid together");
+  Check(store.Save(kDevice, snapshot).ok(), "synthetic organization fixture saves");
+  const auto loaded = store.Load(kDevice);
+  Check(loaded.ok() && loaded.value() && *loaded.value() == snapshot,
+        "favorites, filter combination, ratings, and owned vs imported identities round trip");
+  Check(loaded.value()->favorites.count(SteamId(10)) && loaded.value()->favorites.count(imported) &&
+            loaded.value()->favorites.count(imported_street),
+        "owned and imported favorites remain distinct after reload");
+  Check(loaded.value()->filters == std::set<std::string>({"compat-playable", "hide-demos"}),
+        "Playable and hidden-demos filters are both restored");
+  Check(loaded.value()->scope == "favorites" && loaded.value()->query == "PORTAL",
+        "favorites scope and search text are restored");
+
+  // Query is independent of organization persistence: compose the public APIs
+  // on the same synthetic records. Hidden, demo, and rating filters are applied
+  // from the restored snapshot; install/playability is never inferred here.
+  const auto organization = *loaded.value();
+  const auto matches = playden::QueryLibrary(library, {organization.query});
+  Check(matches == std::vector<playden::GameId>({SteamId(10), imported, SteamId(20)}),
+        "case-insensitive query on mixed records keeps provenance distinct and is sort-stable");
+  std::vector<playden::GameId> favorite_hits;
+  for (const auto& id : matches) {
+    if (organization.favorites.count(id)) favorite_hits.push_back(id);
+  }
+  Check(favorite_hits == std::vector<playden::GameId>({SteamId(10), imported}),
+        "favorites scope keeps owned and imported hits and drops a non-favorite match");
+
+  std::vector<playden::GameId> combined;
+  for (const auto& game : library) {
+    if (!game.id.valid()) continue;
+    if (organization.scope == "favorites" && !organization.favorites.count(game.id)) continue;
+    if (organization.scope != "hidden" && organization.hidden.count(game.id)) continue;
+    if (organization.filters.count("hide-demos") && game.demo) continue;
+    if (organization.filters.count("compat-playable")) {
+      const auto rating = organization.ratings.find(game.id);
+      if (rating == organization.ratings.end() ||
+          (rating->second != playden::CompatibilityRating::kPlayable &&
+           rating->second != playden::CompatibilityRating::kWorks))
+        continue;
+    }
+    combined.push_back(game.id);
+  }
+  // Deduplicate after the first occurrence, matching QueryLibrary identity rules.
+  std::vector<playden::GameId> unique_combined;
+  std::set<playden::GameId> seen;
+  for (const auto& id : combined) {
+    if (seen.insert(id).second) unique_combined.push_back(id);
+  }
+  Check(unique_combined == std::vector<playden::GameId>({SteamId(10), imported}),
+        "favorites plus Playable and hidden-demos keep owned and imported playable titles only");
+  Check(std::find(unique_combined.begin(), unique_combined.end(), imported_street) == unique_combined.end(),
+        "a favorite imported demo is excluded by hidden-demos");
+  Check(std::find(unique_combined.begin(), unique_combined.end(), SteamId(40)) == unique_combined.end(),
+        "a favorite broken title is excluded by the Playable filter");
+  Check(std::find(unique_combined.begin(), unique_combined.end(), SteamId(30)) == unique_combined.end(),
+        "a hidden record is not surfaced outside the hidden scope");
+
+  playden::OrganizationSnapshot empty;
+  Check(playden::OrganizationSnapshotIsValid(empty) && store.Save(kDevice, empty).ok(),
+        "an empty organization (no favorites or filters) saves");
+  const auto cleared = store.Load(kDevice);
+  Check(cleared.ok() && cleared.value() && cleared.value()->favorites.empty() &&
+            cleared.value()->filters.empty() && cleared.value()->hidden.empty() &&
+            *cleared.value() == empty,
+        "clearing organization restores empty favorites and filters");
+  Check(playden::QueryLibrary(library, {"no-such-title"}).empty(),
+        "empty query results stay empty beside an empty organization");
+}
+
 int main() {
   SelectionDoesNotConsumeAnnotationCapacity();
   SharedValidationMatchesEncodedBoundary();
@@ -561,6 +666,7 @@ int main() {
   V1RejectsSemanticCollectionNamesOnLoad();
   V1PreservesOrphanedPersonalState();
   ClearRemovesFinalAndTemporaryFiles();
+  SyntheticLibraryFilterFixtures();
   if (failures) {
     std::fprintf(stderr, "%d organization assertion(s) failed\n", failures);
     return EXIT_FAILURE;
