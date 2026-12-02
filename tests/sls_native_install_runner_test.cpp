@@ -1,3 +1,4 @@
+// Phase 1 final recovery validation: resume with an existing native file list.
 // Exercise the production SessionInstallRunner -> SteamInstallRunner ->
 // DepotInstaller with deterministic, synthetic transport replies. No network,
 // provider credentials, real Steam content, or console runtime is required.
