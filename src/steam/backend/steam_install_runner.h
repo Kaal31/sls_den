@@ -1,7 +1,7 @@
 #pragma once
 
 #include "steam/backend/cdn_client.h"
-#include "sls/source_resolver.h"
+#include "sls/provider_discovery.h"
 #include "steam/backend/cm_client.h"
 #include "steam/backend/depot_installer.h"
 #include "steam/install_service.h"
@@ -38,6 +38,15 @@ class SteamInstallRunner final : public SessionInstallRunner {
   void SetManifestSources(std::function<std::vector<sls::Source>()> sources) {
     source_list_ = std::move(sources);
   }
+  // Host-supplied authenticated metadata transport, independent of Steam.
+  // Configure before starting the worker; no provider is enabled implicitly.
+  using CredentialTransport = std::function<sls::CredentialSourceFetch(const std::atomic<bool>&)>;
+  void SetCredentialManifestSources(std::function<sls::ProviderSelection()> selection,
+                                    sls::CredentialLookup lookup, CredentialTransport transport) {
+    provider_selection_ = std::move(selection);
+    credential_lookup_ = std::move(lookup);
+    credential_transport_ = std::move(transport);
+  }
   // Optional sanitized log: the Steam app ID, step, error category and a short detail; never
   // tokens or account identifiers. Called on the install worker.
   using LogFn = InstallLogFn;
@@ -62,6 +71,9 @@ class SteamInstallRunner final : public SessionInstallRunner {
   std::function<std::vector<sls::Source>()> source_list_;
   std::string source_ca_;
   sls::SourceFetch fixture_fetch_;
+  std::function<sls::ProviderSelection()> provider_selection_;
+  sls::CredentialLookup credential_lookup_;
+  CredentialTransport credential_transport_;
 };
 
 // User-facing text for an install failure category.

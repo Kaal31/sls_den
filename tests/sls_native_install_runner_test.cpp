@@ -180,6 +180,56 @@ int main() {
   Check(result.canceled && !result.ok && access_calls == 4 &&
         !fs::exists(base / "cancel" / DepotInstaller::kInstallRecord),
         "source cancellation stops before native content access");
+  // Exercise the production authenticated metadata boundary. This uses
+  // synthetic credentials and responses only, with no external requests.
+  cancel.store(false);
+  cancel_source = false;
+  runner.SetManifestSources([] { return std::vector<sls::Source>{}; });
+  unsigned credential_reads=0, credential_requests=0;
+  std::string fixture_key;
+  sls::ProviderSelection only_keyed;
+  for (std::size_t i=0; i<4; ++i) only_keyed.toggle(i);
+  runner.SetCredentialManifestSources(
+      [&] { return only_keyed; },
+      [&](std::string_view, std::string* out) {
+        ++credential_reads;
+        *out=fixture_key;
+        return !out->empty();
+      },
+      [&](const std::atomic<bool>&) -> sls::CredentialSourceFetch {
+        return [&](const std::string&, const std::string&, std::uint32_t id,
+                   std::string_view credential, std::string* payload, std::string*) {
+          ++credential_requests;
+          Check(id==400, "authenticated transport receives requested app ID");
+          if (credential != "fixture-valid") return false;
+          *payload="addappid(410)\nsetManifestid(410, \"1111\")\n"
+                   "addappid(420)\nsetManifestid(420, \"2222\")\n";
+          return true;
+        };
+      });
+  result=run("missing-provider-key");
+  Check(result.ok && metadata_status=="unavailable" && credential_reads==1 &&
+        credential_requests==0 && access_calls==5,
+        "missing provider key skips transport and preserves native install");
+  fixture_key="fixture-rejected";
+  result=run("rejected-provider-key");
+  Check(result.ok && metadata_status=="unavailable" && credential_reads==2 &&
+        credential_requests==1 && access_calls==6,
+        "rejected provider credential never blocks authorized Steam installation");
+  fixture_key="fixture-valid";
+  access_error=CmError::kRejected;
+  result=run("provider-cannot-grant");
+  Check(!result.ok && metadata_status=="matched" && credential_requests==2 && access_calls==7,
+        "accepted provider credentials cannot override Steam content refusal");
+  access_error=CmError::kNone;
+  result=run("credential-success");
+  Check(result.ok && metadata_status=="matched" && credential_requests==3 &&
+        access_calls==8 && fs::is_regular_file(base/"credential-success"/DepotInstaller::kInstallRecord),
+        "accepted provider metadata reaches actual authorized installer");
+  acquisition.entitled=false;
+  result=run("credential-no-license");
+  Check(!result.ok && credential_requests==3 && access_calls==8,
+        "unauthorized application never reaches authenticated metadata transport");
   fs::remove_all(base);
   std::cout << "PASS: native session, source fallback, entitlement checks, retry, cancellation and install record\n";
 }

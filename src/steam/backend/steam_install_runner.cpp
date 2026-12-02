@@ -2,7 +2,7 @@
 
 #include "runtime/steamworks.h"
 #include "steam/backend/app_info.h"
-#include "sls/install_handoff.h"
+#include "sls/credential_handoff.h"
 #include "sls/native_source_fetch.h"
 #include "sls/zip_manifest.h"
 #include "sls/zip_inflate.h"
@@ -164,16 +164,36 @@ InstallRunner::Result SteamInstallRunner::InstallApp(const StoredSession& sessio
   const auto source_url = source_url_ ? source_url_() : std::string();
   auto sources = source_list_ ? source_list_() : std::vector<sls::Source>{};
   if (!source_url.empty()) sources.push_back({"legacy", "Legacy custom source", source_url});
+  const sls::ZipManifestDecoder decode_zip =
+      [](std::string_view zip, std::uint32_t app, std::string* lua, std::string* error) {
+        return sls::DecodeZipManifest(zip, app, lua, error, sls::InflateZipRaw);
+      };
+  // Custom metadata sources retain their existing priority. Authenticated
+  // providers are optional, and never receive the Steam session.
+  sls::InstallMetadata metadata;
+  metadata.depots = target.depots;
   if (!sls::ActiveSources(sources).empty()) {
     HttpClient source_http(source_ca_);
-    const auto metadata = sls::ResolveInstallHandoff(id,
+    metadata = sls::ResolveInstallHandoff(id,
         sources,
         fixture_fetch_ ? fixture_fetch_ : sls::MakeNativeSourceFetch(source_http, cancel),
-        target.depots, {},
-        [](std::string_view zip, std::uint32_t app, std::string* lua, std::string* error) {
-          return sls::DecodeZipManifest(zip, app, lua, error, sls::InflateZipRaw);
-        });
-    if (cancel.load()) { result.canceled = true; return result; }
+        target.depots, {}, decode_zip);
+  }
+  if (cancel.load()) { result.canceled = true; return result; }
+  if (metadata.status != "matched" && provider_selection_ && credential_transport_) {
+    const auto transport = credential_transport_(cancel);
+    if (transport) {
+      const auto fetch = [&](const std::string& provider, const std::string& url,
+                             std::uint32_t app, std::string_view secret,
+                             std::string* payload, std::string* error) {
+        return !cancel.load() && transport(provider, url, app, secret, payload, error);
+      };
+      metadata = sls::ResolveCredentialHandoff(id, provider_selection_(), credential_lookup_,
+                                                 fetch, target.depots, {}, decode_zip);
+    }
+  }
+  if (cancel.load()) { result.canceled = true; return result; }
+  if (metadata.status != "disabled") {
     target.depots = metadata.depots;
     // Never log URLs, source text, keys or account identity.
     log("source_metadata", metadata.status.c_str(), "Steam depot authorization and manifest IDs retained");
