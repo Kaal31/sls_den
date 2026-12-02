@@ -1,4 +1,4 @@
-
+// Trigger Hubcap authentication validation
 // CI verification
 // Phase 1 final recovery validation: resume with an existing native file list.
 // Exercise the production SessionInstallRunner -> SteamInstallRunner ->
