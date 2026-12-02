@@ -385,6 +385,10 @@ int main(int argc,char** argv) {
   runner.SetManifestSources([] { return std::vector<sls::Source>{}; });
   unsigned credential_reads=0, credential_requests=0;
   std::string fixture_key;
+  // Synthetic payloads are deliberately independent of the account credential.
+  // No provider endpoint is contacted by these fixture callbacks.
+  std::string keyed_fixture_metadata=complete_metadata;
+  bool cancel_keyed_fixture=false;
   sls::ProviderSelection only_keyed;
   for (std::size_t i=0; i<4; ++i) only_keyed.toggle(i);
   runner.SetCredentialManifestSources(
@@ -400,8 +404,8 @@ int main(int argc,char** argv) {
           ++credential_requests;
           Check(id==400, "authenticated transport receives requested app ID");
           if (credential != "fixture-valid") return false;
-          *payload="addappid(410)\nsetManifestid(410, \"1111\")\n"
-                   "addappid(420)\nsetManifestid(420, \"2222\")\n";
+          if(cancel_keyed_fixture) { cancel.store(true); return false; }
+          *payload=keyed_fixture_metadata;
           return true;
         };
       });
@@ -428,6 +432,43 @@ int main(int argc,char** argv) {
   result=run("credential-no-license");
   Check(!result.ok && credential_requests==3 && access_calls==8,
         "unauthorized application never reaches authenticated metadata transport");
+  // A successful synthetic credential does not establish the integrity of
+  // the returned metadata. Existing access hooks assert the original depot
+  // order and manifest IDs on every invocation.
+  acquisition.entitled=true;
+  const auto before_keyed_access=access_calls;
+  const auto before_keyed_fetch=credential_requests;
+  keyed_fixture_metadata=
+      "addappid(410)\nsetManifestid(410, \"9991\")\n"
+      "addappid(420)\nsetManifestid(420, \"9992\")\n";
+  result=run("credential-stale-manifest");
+  Check(result.ok && access_calls==before_keyed_access+1 &&
+        credential_requests==before_keyed_fetch+1,
+        "stale synthetic manifest IDs cannot replace authorized manifest IDs");
+  keyed_fixture_metadata=complete_metadata+
+      "addappid(999)\nsetManifestid(999, \"9999\")\n";
+  result=run("credential-extra-depot");
+  Check(result.ok && metadata_status=="unowned-depot" &&
+        access_calls==before_keyed_access+2,
+        "extra synthetic depot is excluded from the authorized plan");
+  Check(!fs::exists(base/"credential-extra-depot"/"fixture-999.txt"),
+        "extra synthetic depot has no installed file");
+  keyed_fixture_metadata="not metadata";
+  result=run("credential-malformed-payload");
+  Check(result.ok && metadata_status=="unavailable" &&
+        access_calls==before_keyed_access+3,
+        "malformed authenticated fixture retains original authorized plan");
+  keyed_fixture_metadata=complete_metadata;
+  cancel_keyed_fixture=true;
+  result=run("credential-canceled");
+  Check(result.canceled && !result.ok &&
+        access_calls==before_keyed_access+3 &&
+        !fs::exists(base/"credential-canceled"/DepotInstaller::kInstallRecord),
+        "canceled authenticated fixture stops before content access");
+  cancel_keyed_fixture=false;
+  cancel.store(false);
+  acquisition.entitled=false;
+  std::cout<<"PASS: authenticated synthetic metadata integrity and cancellation\n";
   // Fork-specific Add Game lifecycle, using a temporary registry and only
   // our synthetic text data. Discovery, registration and acquisition remain
   // separate; the registry never acts as a source of Steam authorization.
