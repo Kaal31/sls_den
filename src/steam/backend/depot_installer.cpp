@@ -195,6 +195,18 @@ bool EnsureFileSize(const std::string& path, std::uint64_t size) {
 
 #endif
 
+// Publish native recovery metadata without deleting the previous file first.
+// Windows CRT rename fails if the destination exists; POSIX rename replaces it.
+bool ReplaceInstallMetadata(const std::string& temporary, const std::string& destination) {
+#if defined(_WIN32)
+  return MoveFileExW(std::filesystem::u8path(temporary).c_str(),
+                     std::filesystem::u8path(destination).c_str(),
+                     MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+  return std::rename(temporary.c_str(), destination.c_str()) == 0;
+#endif
+}
+
 // Keep the same errno-based empty-directory semantics on both hosts.
 int RemoveEmptyDirectory(const std::string& path) {
 #if defined(_WIN32)
@@ -586,7 +598,7 @@ InstallOutcome DepotInstaller::Run(const StoredSession& session, const InstallTa
     for (const auto& [key, placement] : placements)
       if (!placement.file->is_symlink())
         std::fprintf(list, "%c\t%s\n", placement.file->is_directory() ? 'd' : 'f', placement.file->path.c_str());
-    if (std::fclose(list) != 0 || std::rename((list_path + ".tmp").c_str(), list_path.c_str()) != 0)
+    if (std::fclose(list) != 0 || !ReplaceInstallMetadata(list_path + ".tmp", list_path))
       return fail(InstallError::kStorage, "cannot write file list");
   }
   std::string journal_header = "#v2 ";
@@ -645,7 +657,7 @@ InstallOutcome DepotInstaller::Run(const StoredSession& session, const InstallTa
     if (!header) return fail(InstallError::kStorage, "cannot write journal");
     const bool written = std::fprintf(header, "%s\n", journal_header.c_str()) >= 0;
     const bool closed = std::fclose(header) == 0;
-    if (!written || !closed || std::rename(temporary.c_str(), journal_path.c_str()) != 0) {
+    if (!written || !closed || !ReplaceInstallMetadata(temporary, journal_path)) {
       std::remove(temporary.c_str());
       return fail(InstallError::kStorage, "cannot write journal");
     }
@@ -1020,7 +1032,7 @@ InstallOutcome DepotInstaller::Run(const StoredSession& session, const InstallTa
                  static_cast<unsigned long long>(access.grants[index].manifest_gid));
   std::fprintf(record, "]}\n");
   const bool closed = std::fclose(record) == 0;
-  if (!closed || std::rename(temporary.c_str(), record_path.c_str()) != 0)
+  if (!closed || !ReplaceInstallMetadata(temporary, record_path))
     return fail(InstallError::kStorage, "cannot write install record");
   std::remove(journal_path.c_str());
   RemoveEmptyDirectory(journal_dir);
