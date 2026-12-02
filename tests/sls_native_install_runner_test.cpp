@@ -6,6 +6,7 @@
 // provider credentials, real Steam content, or console runtime is required.
 #include "steam/backend/steam_install_runner.h"
 #include "steam_id.h"
+#include "sls/added_game_registry.h"
 
 #include <algorithm>
 #include <memory>
@@ -43,7 +44,11 @@ public:
 
 class Acquisition final : public AcquisitionSource {
 public:
+  // Independent fixture responses: app discovery and account acquisition
+  // are deliberately not derived from the external provider or registration.
   CmError error = CmError::kNone;
+  CmError app_info_error = CmError::kNone;
+  bool app_info_present = true;
   bool entitled = true;
   unsigned app_calls = 0, license_calls = 0;
   AppInfoBuffers FetchAppInfo(const StoredSession&, const std::vector<std::uint32_t>& apps,
@@ -51,7 +56,8 @@ public:
     ++app_calls;
     Check(apps == std::vector<std::uint32_t>{400}, "native runner requests selected app");
     AppInfoBuffers result;
-    result.error = CmError::kNone;
+    result.error = app_info_error;
+    if (!result.ok() || !app_info_present) return result;
     result.buffers[400] = R"VDF("appinfo" { "appid" "400" "depots" {
       "420" { "config" { "oslist" "windows" } "manifests" { "public" { "gid" "2222" "size" "100" } } }
       "410" { "config" { "oslist" "windows" } "manifests" { "public" { "gid" "1111" "size" "100" } } }
@@ -231,7 +237,12 @@ int main() {
   std::atomic<bool> cancel{false};
   unsigned source_calls = 0, access_calls = 0, server_calls = 0, manifest_calls = 0, progress_calls = 0;
   CmError access_error = CmError::kNone;
+  CdnError server_error = CdnError::kNone;
   bool outage = false, cancel_source = false;
+  const std::string complete_metadata =
+      "addappid(410)\nsetManifestid(410, \"1111\")\n"
+      "addappid(420)\nsetManifestid(420, \"2222\")\n";
+  std::string fixture_metadata = complete_metadata;
   std::string metadata_status;
   std::vector<InstallStep> steps;
   InstallerHooks hooks;
@@ -250,6 +261,7 @@ int main() {
   };
   hooks.servers = [&](std::uint32_t, const std::atomic<bool>&, std::vector<ContentServer>* servers) {
     ++server_calls;
+    if (server_error != CdnError::kNone) return server_error;
     *servers = {{"fixture.invalid", "fixture.invalid", 1}};
     return CdnError::kNone;
   };
@@ -275,8 +287,7 @@ int main() {
         ++source_calls;
         if (cancel_source) { cancel.store(true); return false; }
         if (outage || url.find("primary") != std::string::npos) return false;
-        *data = "addappid(410)\nsetManifestid(410, \"1111\")\n"
-                "addappid(420)\nsetManifestid(420, \"2222\")\n";
+        *data = fixture_metadata;
         return true;
       });
   runner.SetManifestSources([] {
@@ -389,6 +400,90 @@ int main() {
   result=run("credential-no-license");
   Check(!result.ok && credential_requests==3 && access_calls==8,
         "unauthorized application never reaches authenticated metadata transport");
+  // Fork-specific Add Game lifecycle, using a temporary registry and only
+  // our synthetic text data. Discovery, registration and acquisition remain
+  // separate; the registry never acts as a source of Steam authorization.
+  sls::AddedGameRegistry registry;
+  Check(registry.Upsert(400, "Synthetic registered game"), "register fixture catalogue entry");
+  const std::vector<sls::Source> registration_sources{
+      {"fixture", "Fixture", "https://fixture.invalid/{appid}.lua", true}};
+  unsigned registration_fetches = 0;
+  const auto discovered = sls::ResolveManifest(400, registration_sources,
+      [&](const std::string& url, std::string* data, std::string*) {
+        ++registration_fetches;
+        Check(url == "https://fixture.invalid/400.lua", "registration resolves selected fixture");
+        *data = complete_metadata;
+        return true;
+      });
+  const auto registry_root = base / "registered-games";
+  Check(discovered.ok && registration_fetches == 1 &&
+        registry.ApplyDiscovery(400, discovered.source_id, discovered.metadata) &&
+        registry.Save(registry_root), "persist discovered fixture metadata");
+  sls::AddedGameRegistry restored;
+  Check(restored.Load(registry_root), "reload registered game in fresh registry");
+  const auto* registered = restored.Find(400);
+  Check(registered && registered->title == "Synthetic registered game" &&
+        registered->source_id == "fixture" && registered->metadata.depots.size() == 2,
+        "registered fixture retains metadata independently of installation");
+  Check(!fs::exists(registry_root / DepotInstaller::kInstallRecord),
+        "registration is not an installed game");
+
+  // Use the existing native runner and its fake source callback, not another
+  // installer. Reset the optional keyed fixture so these cases exercise the
+  // ordinary source path independently of the earlier authentication cases.
+  runner.SetCredentialManifestSources({}, {}, {});
+  runner.SetManifestSources([&] { return registration_sources; });
+  const auto registered_id = registered->app_id;
+  Check(registered_id == 400, "selected record is the test-only game");
+  const auto before_registered_source = source_calls;
+  const auto before_registered_access = access_calls;
+  result = runner.Install(SteamId(registered_id), (base / "registered-unlicensed").generic_string(),
+                          cancel, {}, {});
+  Check(!result.ok && source_calls == before_registered_source &&
+        access_calls == before_registered_access,
+        "restored metadata does not grant synthetic entitlement");
+  acquisition.entitled = true;
+  acquisition.app_info_present = false;
+  result = run("missing-app-info");
+  Check(!result.ok && !result.retry_later && source_calls == before_registered_source &&
+        access_calls == before_registered_access, "missing app info stops before content");
+  acquisition.app_info_present = true;
+  acquisition.app_info_error = CmError::kTimeout;
+  result = run("app-info-timeout");
+  Check(!result.ok && result.retry_later && source_calls == before_registered_source &&
+        access_calls == before_registered_access, "app info timeout can be retried");
+  acquisition.app_info_error = CmError::kNone;
+  acquisition.error = CmError::kTimeout;
+  result = run("acquisition-timeout");
+  Check(!result.ok && result.retry_later && source_calls == before_registered_source &&
+        access_calls == before_registered_access, "acquisition timeout can be retried");
+  acquisition.error = CmError::kNone;
+
+  fixture_metadata = "addappid(410)\nsetManifestid(410, \"1111\")\n";
+  result = run("incomplete-metadata");
+  Check(result.ok && metadata_status == "incomplete" &&
+        access_calls == before_registered_access + 1,
+        "incomplete provider data preserves full fixture plan");
+  fixture_metadata = complete_metadata;
+  server_error = CdnError::kNetwork;
+  const auto before_manifest = manifest_calls;
+  result = run("registered-content-retry");
+  Check(!result.ok && result.retry_later && manifest_calls == before_manifest &&
+        !fs::exists(base / "registered-content-retry" / DepotInstaller::kInstallRecord),
+        "simulated server outage leaves no completion record");
+  server_error = CdnError::kNone;
+  result = runner.Install(SteamId(registered_id), (base / "registered-content-retry").generic_string(),
+                          cancel, {}, {});
+  Check(result.ok && metadata_status == "matched" &&
+        fs::is_regular_file(base / "registered-content-retry" / DepotInstaller::kInstallRecord),
+        "registered fixture completes via native runner after server recovery");
+  Check(restored.Erase(registered_id) && restored.Save(registry_root),
+        "remove registration using existing registry");
+  sls::AddedGameRegistry after_removal;
+  Check(after_removal.Load(registry_root) && !after_removal.Find(registered_id) &&
+        fs::is_regular_file(base / "registered-content-retry" / DepotInstaller::kInstallRecord),
+        "registration removal is independent of native installed files");
+  std::cout << "PASS: registered fixture discovery, persistence, independent acquisition and content retry\n";
   NativeJournalRecovery(base / "journal-recovery");
   fs::remove_all(base);
   std::cout << "PASS: native session, source fallback, entitlement checks, retry, cancellation and install record\n";
