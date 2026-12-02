@@ -200,4 +200,45 @@ int main() {
   }
   // Discovery results are catalog entries only: the page type has no ownership, licence or install state.
   static_assert(sizeof(SteamCatalogTitle::app_id)==4,"catalog titles are plain id+name records");
+
+  // Worker integration contract (worker and UI are not modified here).
+  // SteamCatalogWorker::Search / Run call SteamStoreSearchUrl(query) (start=0, count=30) and
+  // ParseSteamStoreSearchResponse (start=0, count=100). A well-behaved first page therefore
+  // matches the explicit count=30 parse; a hostile extra row is accepted only by the legacy wrapper.
+  {
+    const auto worker_url=SteamStoreSearchUrl("Half Life");
+    assert(worker_url.find("start=0&count=30")!=std::string::npos);
+    assert(kSteamCatalogDefaultCount==30 && kSteamCatalogMaxCount==100);
+    std::string thirty;
+    for(unsigned id=1;id<=30;++id)thirty+=row(id,"Title "+std::to_string(id));
+    thirty+=row(31,"Extra");
+    SteamCatalogPage honoured, requested, legacy;
+    const auto first_page=body(90,thirty);
+    // Honouring count=30 means the 31st row is absent from the body.
+    std::string honoured_html;
+    for(unsigned id=1;id<=30;++id)honoured_html+=row(id,"Title "+std::to_string(id));
+    assert(ParseSteamStoreSearchPage(body(90,honoured_html),0,kSteamCatalogDefaultCount,&honoured));
+    assert(ParseSteamStoreSearchResponse(body(90,honoured_html),&legacy));
+    assert(honoured.titles.size()==30 && legacy.titles.size()==30);
+    assert(honoured.next_start==30 && legacy.next_start==30 && honoured.has_more && legacy.has_more);
+    assert(honoured.titles.back().app_id==30 && legacy.titles.back().name=="Title 30");
+    // Same start/count must be used to parse a later page; the legacy wrapper always starts at 0.
+    SteamCatalogPage later;
+    assert(ParseSteamStoreSearchPage(body(90,row(31,"Next")),30,kSteamCatalogDefaultCount,&later));
+    assert(later.start==30 && later.next_start==31 && later.titles.size()==1 && later.has_more);
+    assert(ParseSteamStoreSearchResponse(body(90,row(31,"Next")),&legacy));
+    assert(legacy.start==0 && legacy.next_start==1);
+    assert(!AppendSteamCatalogPage(&honoured,legacy)); // start 0 is not the next offset (30)
+    assert(honoured.titles.size()==30 && honoured.next_start==30);
+    // If the server ignored count=30 and returned 31 rows, only the legacy (count=100) entry point keeps the extra.
+    assert(ParseSteamStoreSearchPage(first_page,0,kSteamCatalogDefaultCount,&requested));
+    assert(ParseSteamStoreSearchResponse(first_page,&legacy));
+    assert(requested.titles.size()==30 && requested.next_start==30 && requested.has_more);
+    assert(legacy.titles.size()==31 && legacy.next_start==31 && legacy.has_more);
+    assert(legacy.titles.back().app_id==31 && requested.titles.back().app_id==30);
+    // Entity decoding is applied by the parser to the raw body the worker would pass through.
+    SteamCatalogPage entities;
+    assert(ParseSteamStoreSearchResponse(body(1,row(7,"A &amp;lt;B&amp;gt;")),&entities));
+    assert(entities.titles.size()==1 && entities.titles[0].name=="A &lt;B&gt;");
+  }
 }
