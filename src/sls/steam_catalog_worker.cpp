@@ -1,5 +1,8 @@
 #include "sls/steam_catalog_worker.h"
 #include "sls/zip_inflate.h"
+#include "sls/native_source_fetch.h"
+#include "sls/credential_adapter.h"
+#include "steam/secret.h"
 #include <utility>
 #include <chrono>
 #include <algorithm>
@@ -26,15 +29,38 @@ std::optional<SteamCatalogWorker::DiscoveryResult> SteamCatalogWorker::PollDisco
   std::lock_guard<std::mutex> guard(mutex_);
   return std::exchange(discovery_ready_,std::nullopt);
 }
+void SteamCatalogWorker::CheckAccount(std::uint64_t generation) {
+  std::lock_guard<std::mutex> guard(mutex_);
+  account_queued_=generation;
+  account_ready_.reset();
+}
+std::optional<SteamCatalogWorker::AccountResult> SteamCatalogWorker::PollAccount() {
+  std::lock_guard<std::mutex> guard(mutex_);
+  return std::exchange(account_ready_,std::nullopt);
+}
 void SteamCatalogWorker::Run(){
   steam::HttpClient http(ca_);
   while(!stop_) {
     std::optional<std::string> query;
     std::optional<DiscoveryRequest> discovery;
+    std::optional<std::uint64_t> account;
     {
       std::lock_guard<std::mutex> guard(mutex_);
-      query=std::exchange(queued_,std::nullopt);
-      if(!query)discovery=std::exchange(discovery_queued_,std::nullopt);
+      account=std::exchange(account_queued_,std::nullopt);
+      if(!account)query=std::exchange(queued_,std::nullopt);
+      if(!account && !query)discovery=std::exchange(discovery_queued_,std::nullopt);
+    }
+    if(account) {
+      AccountResult outcome;
+      outcome.generation=*account;
+      std::string key;
+      if(ReadStoredKey("moapikey",&key))
+        outcome.status=CheckHubcapAccountViaHttp(http,stop_,key);
+      else outcome.status.status=HubcapStatus::MissingCredential;
+      steam::ZeroizeSecret(key);
+      std::lock_guard<std::mutex> guard(mutex_);
+      if(!stop_ && !account_queued_)account_ready_=outcome;
+      continue;
     }
     if(discovery) {
       DiscoveryResult outcome;

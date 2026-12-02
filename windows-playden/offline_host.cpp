@@ -253,6 +253,23 @@ int main(int argc,char** argv){
       StartupError("Provider API key leaked into simulation snapshot");return 8;
    }
    Log("SLS source key masking and snapshot protection smoke test passed");
+   if(!simulation.action("focus:settings-hubcap-account") || !simulation.action("cross")) {
+     StartupError("Hubcap account status control missing");return 8;
+   }
+   const auto check=simulation.TakeHubcapAccountCheck();
+   if(!check || simulation.TakeHubcapAccountCheck()) {
+     StartupError("Hubcap check was not dispatched exactly once");return 8;
+   }
+   simulation.UpdateHubcapAccountCheck(*check,{playden::sls::HubcapStatus::Ready,false});
+   const auto account_row=std::find_if(simulation.view().rows.begin(),simulation.view().rows.end(),
+       [](const auto& row){return row.key=="settings-hubcap-account";});
+   if(account_row==simulation.view().rows.end() || account_row->value!="Verified · Requests unavailable"){
+     StartupError("Hubcap account permission state missing");return 8;
+   }
+   simulation.UpdateHubcapAccountCheck(*check,{playden::sls::HubcapStatus::Rejected});
+   if(simulation.snapshot().find("Credential rejected")!=std::string::npos) {
+     StartupError("Duplicate stale account result was accepted");return 8;
+   }
 
    // Public Steam catalog must never become an owned/installed Game row.
    simulation.action("route:library");
@@ -299,6 +316,8 @@ int main(int argc,char** argv){
      StartupError("Added Steam title cannot request SLS discovery");return 8;
    }
    const auto source_request=simulation.TakeAddedGameSourceRequest();
+   simulation.action("focus:added-discover-620");
+   simulation.action("cross");
    if(source_request!=std::optional<std::uint32_t>{620} ||
       simulation.TakeAddedGameSourceRequest()) {
      StartupError("Added-game discovery request not delivered exactly once");return 8;
@@ -319,6 +338,9 @@ setManifestid(620, "123456789")
      StartupError("Added title did not resolve fallback manifest provider");return 8;
    }
    simulation.UpdateAddedGameDiscovery(*source_request,discovered);
+   if(simulation.TakeAddedGameSourceRequest()) {
+     StartupError("Duplicate active discovery was queued");return 8;
+   }
    const auto status_row=std::find_if(simulation.view().rows.begin(),simulation.view().rows.end(),
      [](const auto& row){return row.key=="added-discover-620";});
    if(status_row==simulation.view().rows.end() ||
@@ -1079,8 +1101,18 @@ setManifestid(620, "123456789")
          "Offline preview · Use online preview to check configured SLS sources");
 #endif
      }
+     if(auto generation=simulation.TakeHubcapAccountCheck()) {
+#ifdef PLAYDEN_WINDOWS_PUBLIC_CATALOG
+       if(catalog_worker)catalog_worker->CheckAccount(*generation);
+       else simulation.UpdateHubcapAccountCheck(*generation,{playden::sls::HubcapStatus::Unavailable});
+#else
+       simulation.UpdateHubcapAccountCheck(*generation,{playden::sls::HubcapStatus::Unavailable});
+#endif
+     }
 #ifdef PLAYDEN_WINDOWS_PUBLIC_CATALOG
      if(catalog_worker) {
+       if(auto account=catalog_worker->PollAccount())
+         simulation.UpdateHubcapAccountCheck(account->generation,account->status);
        if(auto outcome=catalog_worker->PollDiscovery()) {
          simulation.UpdateAddedGameDiscovery(outcome->app_id,outcome->resolution);
        }

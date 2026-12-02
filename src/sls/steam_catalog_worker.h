@@ -1,6 +1,7 @@
 #pragma once
 #include "sls/steam_catalog_search.h"
 #include "sls/provider_discovery.h"
+#include "sls/hubcap_account_status.h"
 #include "steam/backend/http_client.h"
 #include <atomic>
 #include <mutex>
@@ -20,6 +21,9 @@ public:
   void Discover(std::uint32_t app_id,ProviderSelection selection);
   struct DiscoveryResult { std::uint32_t app_id=0; Resolution resolution; };
   std::optional<DiscoveryResult> PollDiscovery();
+  void CheckAccount(std::uint64_t generation);
+  struct AccountResult { std::uint64_t generation=0; HubcapAccountStatus status; };
+  std::optional<AccountResult> PollAccount();
 private:
   void Run();
   std::string ca_;
@@ -31,5 +35,7 @@ private:
   struct DiscoveryRequest { std::uint32_t app_id=0; ProviderSelection selection; };
   std::optional<DiscoveryRequest> discovery_queued_;
   std::optional<DiscoveryResult> discovery_ready_;
+  std::optional<std::uint64_t> account_queued_;
+  std::optional<AccountResult> account_ready_;
 };
 }

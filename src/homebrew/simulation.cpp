@@ -850,16 +850,49 @@ void Simulation::FailSteamCatalogSearch(std::string query) {
 }
 
 std::optional<std::uint32_t> Simulation::TakeAddedGameSourceRequest() {
-    return std::exchange(pending_added_source_request_,std::nullopt);
+    if(active_added_source_request_ || pending_added_source_requests_.empty())return std::nullopt;
+    active_added_source_request_=pending_added_source_requests_.front();
+    pending_added_source_requests_.pop_front();
+    discard_active_added_source_=false;
+    return active_added_source_request_;
+}
+std::optional<std::uint64_t> Simulation::TakeHubcapAccountCheck() {
+    return std::exchange(pending_hubcap_check_,std::nullopt);
+}
+void Simulation::UpdateHubcapAccountCheck(std::uint64_t generation,sls::HubcapAccountStatus result) {
+    if(generation!=hubcap_check_generation_ || !hubcap_checking_)return;
+    hubcap_checking_=false;
+    switch(result.status) {
+    case sls::HubcapStatus::MissingCredential: hubcap_status_="Not configured"; break;
+    case sls::HubcapStatus::InvalidCredential: hubcap_status_="Invalid credential format"; break;
+    case sls::HubcapStatus::Rejected: hubcap_status_="Credential rejected"; break;
+    case sls::HubcapStatus::RateLimited: hubcap_status_="Rate limited · Try later"; break;
+    case sls::HubcapStatus::Unavailable: hubcap_status_="Unavailable · Try later"; break;
+    case sls::HubcapStatus::InvalidResponse: hubcap_status_="Invalid provider response"; break;
+    case sls::HubcapStatus::Canceled: hubcap_status_="Canceled"; break;
+    case sls::HubcapStatus::Ready:
+        hubcap_status_=result.can_make_requests ? "Verified · Requests allowed" : "Verified · Requests unavailable";
+        break;
+    }
+    rebuild_view();
 }
 void Simulation::UpdateAddedGameSourceStatus(std::uint32_t app_id,std::string status) {
+    if(active_added_source_request_==app_id) {
+        active_added_source_request_.reset();
+        if(std::exchange(discard_active_added_source_,false))return;
+    }
     if(!manually_added_games_.count(app_id))return;
     added_source_status_[app_id]=std::move(status);
     rebuild_view();
 }
 
 void Simulation::UpdateAddedGameDiscovery(std::uint32_t app_id,const sls::Resolution& result) {
-    if(!manually_added_games_.count(app_id))return;
+    if(active_added_source_request_!=app_id)return;
+    if(discard_active_added_source_ || !manually_added_games_.count(app_id)) {
+        active_added_source_request_.reset();
+        discard_active_added_source_=false;
+        return;
+    }
     auto next=added_game_registry_;
     if(result.ok && next.ApplyDiscovery(app_id,result.source_id,result.metadata)){
         if(!CommitAddedGames(std::move(next))){
@@ -900,6 +933,9 @@ void Simulation::SetVerifiedGameFixes(
 void Simulation::SetSlsSourcePreferencePath(std::filesystem::path path) {
     sls_source_preference_path_=std::move(path);
     manually_added_games_.clear();
+    pending_added_source_requests_.clear();
+    added_source_status_.clear();
+    if(active_added_source_request_)discard_active_added_source_=true;
     added_game_registry_=sls::AddedGameRegistry{};
     if(!sls_source_preference_path_.empty() &&
        added_game_registry_.Load(sls_source_preference_path_.parent_path())){
@@ -5526,6 +5562,10 @@ void Simulation::rebuild_view() {
                 row.value=(sls_preview_keys_.count(std::string(field.id)) || sls::HasStoredKey(std::string(field.id)))?"Configured":"Not set";
                 row.subtitle="Masked credential in Windows Credential Manager; excluded from profiles and logs";
             }
+            auto& account=add("settings-hubcap-account",RowKind::Action,
+                              "Hubcap account status","hubcap-account-check");
+            account.value=hubcap_status_;
+            account.subtitle="Read-only credential check; never authorizes game content";
         }
         if (live()) {
             auto& source = add("settings-manifest-source", RowKind::Action, "Lua Den · Manifest source", "manifest-source-edit");
@@ -6098,6 +6138,12 @@ void Simulation::commit_editor() {
         if(id=="moapikey" || id=="ryuu" || id=="steamweb" || id=="luatools"){
             const bool saved=sls::StoreKey(id,state_.editor.value);
             if(!saved) push_notice({"sls-key-store-failed","Could not save API key in Windows Credential Manager.","",true,0,true});
+            if(saved && id=="moapikey") {
+                ++hubcap_check_generation_;
+                pending_hubcap_check_.reset();
+                hubcap_checking_=false;
+                hubcap_status_="Not checked";
+            }
             auto& existing=sls_preview_keys_[id];
             steam::ZeroizeSecret(existing);
             // Do not retain the credential in the simulation model after persisting.
@@ -6918,8 +6964,12 @@ void Simulation::activate() {
             const auto found=std::find_if(manually_added_games_.begin(),manually_added_games_.end(),
                 [&](const auto& entry){return std::to_string(entry.first)==value;});
             if(found!=manually_added_games_.end()) {
-                pending_added_source_request_=found->first;
-                added_source_status_[found->first]="Checking SLS sources…";
+                const auto app=found->first;
+                if((active_added_source_request_!=app || discard_active_added_source_) &&
+                   std::find(pending_added_source_requests_.begin(),pending_added_source_requests_.end(),app)==pending_added_source_requests_.end()) {
+                    pending_added_source_requests_.push_back(app);
+                    added_source_status_[app]="Queued for metadata check";
+                }
             }
         }
     }
@@ -6943,7 +6993,11 @@ void Simulation::activate() {
                         push_notice({"added-game-failed","Unable to save registration removal.","",false,0,true});
                     } else {
                         added_source_status_.erase(hit->first);
-                        if(pending_added_source_request_==hit->first) pending_added_source_request_.reset();
+                        const auto app=hit->first;
+                        pending_added_source_requests_.erase(
+                            std::remove(pending_added_source_requests_.begin(),pending_added_source_requests_.end(),app),
+                            pending_added_source_requests_.end());
+                        if(active_added_source_request_==app)discard_active_added_source_=true;
                         manually_added_games_.erase(hit);
                         push_notice({"added-game-removed","Manual Lua Den registration removed; Steam ownership was unchanged.","",false,0,true});
                     }
@@ -7003,6 +7057,12 @@ void Simulation::activate() {
         sls_fixture_discovery_status_=result.ok?
             ("Fixture OK · "+result.source_id+" · "+std::to_string(result.metadata.depots.size())+" depot"):
             "Fixture unavailable";
+    } else if(action_name=="hubcap-account-check") {
+        if(!hubcap_checking_) {
+            hubcap_checking_=true;
+            hubcap_status_="Checking…";
+            pending_hubcap_check_=++hubcap_check_generation_;
+        }
     } else if(action_name.rfind("sls-default-toggle-",0)==0) {
         const std::string idx=action_name.substr(19);
         if(idx.size()==1 && idx[0]>='0' && idx[0]<='4'){

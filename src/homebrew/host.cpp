@@ -837,7 +837,13 @@ int main(int argc, char** argv) {
             else simulation.UpdateAddedGameSourceStatus(*app_id,
                 "Network discovery unavailable · Enable network access in native host");
         }
+        if (auto generation=simulation.TakeHubcapAccountCheck()) {
+            if(discovery)discovery->CheckAccount(*generation);
+            else simulation.UpdateHubcapAccountCheck(*generation,{playden::sls::HubcapStatus::Unavailable});
+        }
         if (discovery) {
+            if(auto account=discovery->PollAccount())
+                simulation.UpdateHubcapAccountCheck(account->generation,account->status);
             if (auto result = discovery->Poll()) {
                 if (result->ok) simulation.UpdateSteamCatalogResults(result->query, std::move(result->page));
                 else simulation.FailSteamCatalogSearch(result->query);

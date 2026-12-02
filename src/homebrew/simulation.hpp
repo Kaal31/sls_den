@@ -12,6 +12,8 @@
 #include "sls/fix_source_discovery.h"
 #include "sls/steam_catalog_search.h"
 #include "sls/added_game_registry.h"
+#include "sls/hubcap_account_status.h"
+#include <deque>
 #include "sls/source_resolver.h"
 
 #include <array>
@@ -740,6 +742,8 @@ public:
     void UpdateSteamCatalogResults(std::string query,sls::SteamCatalogPage page);
     void FailSteamCatalogSearch(std::string query);
     [[nodiscard]] std::optional<std::uint32_t> TakeAddedGameSourceRequest();
+    [[nodiscard]] std::optional<std::uint64_t> TakeHubcapAccountCheck();
+    void UpdateHubcapAccountCheck(std::uint64_t generation, sls::HubcapAccountStatus result);
     [[nodiscard]] const sls::ProviderSelection& SelectedSlsSources() const noexcept { return sls_sources_; }
     void UpdateAddedGameSourceStatus(std::uint32_t app_id, std::string status);
     void UpdateAddedGameDiscovery(std::uint32_t app_id,const sls::Resolution& resolution);
@@ -924,7 +928,13 @@ private:
     sls::SteamCatalogPage catalog_search_results_;
     std::map<std::uint32_t,std::string> manually_added_games_; // UI projection of the registry
     sls::AddedGameRegistry added_game_registry_;
-    std::optional<std::uint32_t> pending_added_source_request_;
+    std::deque<std::uint32_t> pending_added_source_requests_;
+    std::optional<std::uint32_t> active_added_source_request_;
+    bool discard_active_added_source_ = false;
+    std::uint64_t hubcap_check_generation_ = 0;
+    std::optional<std::uint64_t> pending_hubcap_check_;
+    bool hubcap_checking_ = false;
+    std::string hubcap_status_ = "Not checked";
     std::map<std::uint32_t,std::string> added_source_status_;
     bool CommitAddedGames(sls::AddedGameRegistry next);
     std::set<std::uint32_t> denuvo_known_;
