@@ -166,6 +166,8 @@ void NativeJournalRecovery(const fs::path& root) {
   const auto record=root/DepotInstaller::kInstallRecord;
   Check(fs::is_regular_file(journal) && !fs::exists(record),
         "interrupted run retains native journal without completion record");
+  Check(fs::is_regular_file(root / DepotInstaller::kFileList),
+        "interrupted run retains the native file list that resume must replace");
   {
     std::ifstream in(journal,std::ios::binary);
     const std::string contents{std::istreambuf_iterator<char>(in),{}};
