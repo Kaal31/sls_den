@@ -18,8 +18,8 @@ using HandoffObserver=std::function<void(const HandoffRecord&)>;
 inline InstallMetadata ResolveInstallHandoff(
     std::uint32_t app_id,const std::vector<Source>& sources,const SourceFetch& fetch,
     const std::vector<steam::DepotInfo>& steam_authorized,
-    const HandoffObserver& observe={}) {
-  auto metadata=ResolveInstallMetadata(app_id,sources,fetch,steam_authorized);
+    const HandoffObserver& observe={}, const ZipManifestDecoder& decode_zip={}) {
+  auto metadata=ResolveInstallMetadata(app_id,sources,fetch,steam_authorized,decode_zip);
   if(observe)observe({app_id,metadata.status,metadata.resolution.source_id,metadata.depots});
   return metadata;
 }

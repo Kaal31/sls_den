@@ -4,6 +4,8 @@
 #include "steam/backend/app_info.h"
 #include "sls/install_handoff.h"
 #include "sls/native_source_fetch.h"
+#include "sls/zip_manifest.h"
+#include "sls/zip_inflate.h"
 
 #include <set>
 #include <charconv>
@@ -166,7 +168,11 @@ InstallRunner::Result SteamInstallRunner::InstallApp(const StoredSession& sessio
     HttpClient source_http(source_ca_);
     const auto metadata = sls::ResolveInstallHandoff(id,
         sources,
-        fixture_fetch_ ? fixture_fetch_ : sls::MakeNativeSourceFetch(source_http, cancel), target.depots);
+        fixture_fetch_ ? fixture_fetch_ : sls::MakeNativeSourceFetch(source_http, cancel),
+        target.depots, {},
+        [](std::string_view zip, std::uint32_t app, std::string* lua, std::string* error) {
+          return sls::DecodeZipManifest(zip, app, lua, error, sls::InflateZipRaw);
+        });
     if (cancel.load()) { result.canceled = true; return result; }
     target.depots = metadata.depots;
     // Never log URLs, source text, keys or account identity.

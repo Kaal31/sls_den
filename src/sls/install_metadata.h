@@ -14,11 +14,12 @@ struct InstallMetadata {
 // content. Steam order, GIDs, DLC selection and authorization stay authoritative.
 inline InstallMetadata ResolveInstallMetadata(std::uint32_t app, const std::vector<Source>& sources,
                                               const SourceFetch& fetch,
-                                              const std::vector<steam::DepotInfo>& authorized) {
+                                              const std::vector<steam::DepotInfo>& authorized,
+                                              const ZipManifestDecoder& decode_zip = {}) {
   InstallMetadata result;
   result.depots = authorized;
   if (ActiveSources(sources).empty()) return result;
-  result.resolution = ResolveManifest(app, sources, fetch);
+  result.resolution = ResolveManifest(app, sources, fetch, decode_zip);
   if (!result.resolution.ok) { result.status = "unavailable"; return result; }
   const auto plan = PlanAuthorizedDepots(result.resolution.metadata, authorized);
   if (!plan.unrecognized.empty()) { result.status = "unowned-depot"; return result; }

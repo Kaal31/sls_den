@@ -2,6 +2,7 @@
 #include "sls/zip_manifest.h"
 #include "sls/zip_inflate.h"
 #include "sls/provider_discovery.h"
+#include "sls/install_handoff.h"
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -85,5 +86,24 @@ int main() {
   Check(result.ok&&result.source_id=="sushi"&&result.metadata.depots.size()==1&&
         result.metadata.depots[0].manifest_gid==123456789,
         "SLS fallback accepts real DEFLATE manifest and exposes depot metadata");
+  // The same archive decoder is supplied by the production SteamInstallRunner.
+  const ZipManifestDecoder decoder=[](std::string_view zip,std::uint32_t id,std::string* out,std::string* why) {
+    return DecodeZipManifest(zip,id,out,why,InflateZipRaw);
+  };
+  const std::vector<Source> sources{
+      {"first","First","https://first.example.invalid/{appid}",true},
+      {"second","Second","https://second.example.invalid/{appid}",true}};
+  playden::steam::DepotInfo authorized;
+  authorized.id=480; authorized.manifest_gid=42;
+  unsigned calls=0;
+  const auto handoff=ResolveInstallHandoff(app,sources,
+    [&](const std::string&,std::string* bytes,std::string*) {
+      ++calls; *bytes=calls==1?Archive("480.lua",lua,compressed,true):valid; return true;
+    },{authorized},{},decoder);
+  Check(handoff.status=="matched" && handoff.resolution.source_id=="second" &&
+        handoff.resolution.attempts.size()==2 &&
+        handoff.resolution.attempts[0].status=="invalid_archive" &&
+        handoff.depots.size()==1 && handoff.depots[0].manifest_gid==42,
+        "production metadata handoff falls back after bad CRC and retains authoritative Steam GID");
   std::cout<<"PASS: portable SLS ZIP DEFLATE, integrity checks and source fallback\n";
 }
