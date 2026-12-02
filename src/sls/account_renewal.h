@@ -3,14 +3,16 @@
 // and protected storage. The simulation uses synthetic callbacks. No network
 // endpoints, content access or installation decisions belong in this class.
 #include "sls/luatools_session_record.h"
+#include "sls/account_http_status.h"
 #include <functional>
 #include <limits>
 namespace playden::sls {
 enum class AccountRenewalStatus {
   NoSession, Fresh, UnknownExpiry, ReauthenticationRequired, Deferred,
-  RefreshFailed, InvalidResponse, SaveFailed, Renewed
+  RefreshFailed, InvalidResponse, SaveFailed, Renewed, RateLimited, Canceled
 };
 using AccountRenewalFetch=std::function<bool(const LuatoolsSession&,LuatoolsSession*)>;
+using AccountRenewalDetailedFetch=std::function<AccountHttpStatus(const LuatoolsSession&,LuatoolsSession*)>;
 using AccountRenewalSave=std::function<bool(const LuatoolsSessionRecord&)>;
 class AccountRenewal {
 public:
@@ -20,7 +22,7 @@ public:
   ~AccountRenewal(){Reset();}
   void Reset() {
     Wipe(current_);Wipe(pending_);
-    next_attempt_.reset();last_tick_.reset();
+    next_attempt_.reset();last_tick_.reset();reauth_required_=false;
   }
   void Load(LuatoolsSessionRecord record) {
     Reset();
@@ -33,6 +35,15 @@ public:
   bool HasPendingSave() const {return pending_.has_value();}
   AccountRenewalStatus Tick(std::uint64_t now,const AccountRenewalFetch& refresh,
                             const AccountRenewalSave& save) {
+    AccountRenewalDetailedFetch detailed;
+    if(refresh)detailed=[&](const LuatoolsSession& prior,LuatoolsSession* next){
+      return refresh(prior,next)?AccountHttpStatus::Accepted:AccountHttpStatus::Unavailable;
+    };
+    return TickDetailed(now,detailed,save);
+  }
+  AccountRenewalStatus TickDetailed(std::uint64_t now,const AccountRenewalDetailedFetch& refresh,
+                                    const AccountRenewalSave& save) {
+    if(reauth_required_)return AccountRenewalStatus::ReauthenticationRequired;
     // A rollback must not trigger another network attempt or extend a lifetime.
     if(last_tick_ && now<*last_tick_)return AccountRenewalStatus::Deferred;
     last_tick_=now;
@@ -49,9 +60,26 @@ public:
     if(!ValidLuatoolsToken(current_->session.refresh_token))return AccountRenewalStatus::ReauthenticationRequired;
     if(!refresh)return AccountRenewalStatus::RefreshFailed;
     LuatoolsSession renewed;
-    if(!refresh(current_->session,&renewed)){
+    const auto outcome=refresh(current_->session,&renewed);
+    if(outcome!=AccountHttpStatus::Accepted){
       steam::ZeroizeSecret(renewed.access_token);steam::ZeroizeSecret(renewed.refresh_token);
-      Backoff(now);return AccountRenewalStatus::RefreshFailed;
+      switch(outcome){
+        case AccountHttpStatus::Rejected:
+          Wipe(current_);reauth_required_=true;
+          return AccountRenewalStatus::ReauthenticationRequired;
+        case AccountHttpStatus::InvalidResponse:
+          // The server may have accepted and rotated a token before sending
+          // an unusable response. Avoid an automatic replay.
+          Wipe(current_);reauth_required_=true;
+          return AccountRenewalStatus::InvalidResponse;
+        case AccountHttpStatus::RateLimited:
+          Backoff(now,300);return AccountRenewalStatus::RateLimited;
+        case AccountHttpStatus::Canceled:
+          // Cancellation does not establish rejection or a new valid session.
+          Backoff(now);return AccountRenewalStatus::Canceled;
+        default:
+          Backoff(now);return AccountRenewalStatus::RefreshFailed;
+      }
     }
     if(renewed.refresh_token.empty())renewed.refresh_token=current_->session.refresh_token;
     pending_=LuatoolsSessionRecord{std::move(renewed),now};
@@ -59,7 +87,7 @@ public:
     if(pending_->session.expires_in<=0 || !EncodeLuatoolsSessionRecord(*pending_,&encoded)){
       // A successful refresh may have rotated the old token. Do not retry it
       // automatically after an unusable response; require explicit re-login.
-      Wipe(pending_);Wipe(current_);
+      Wipe(pending_);Wipe(current_);reauth_required_=true;
       return AccountRenewalStatus::InvalidResponse;
     }
     steam::ZeroizeSecret(encoded);
@@ -70,9 +98,9 @@ private:
     if(record){steam::ZeroizeSecret(record->session.access_token);steam::ZeroizeSecret(record->session.refresh_token);}
     record.reset();
   }
-  void Backoff(std::uint64_t now){
-    next_attempt_=now>std::numeric_limits<std::uint64_t>::max()-60?
-      std::numeric_limits<std::uint64_t>::max():now+60;
+  void Backoff(std::uint64_t now,std::uint64_t seconds=60){
+    next_attempt_=now>std::numeric_limits<std::uint64_t>::max()-seconds?
+      std::numeric_limits<std::uint64_t>::max():now+seconds;
   }
   AccountRenewalStatus Persist(std::uint64_t now,const AccountRenewalSave& save){
     // Keep the rotated response staged if storage is temporarily unavailable.
@@ -85,5 +113,6 @@ private:
   }
   std::optional<LuatoolsSessionRecord> current_,pending_;
   std::optional<std::uint64_t> next_attempt_,last_tick_;
+  bool reauth_required_=false;
 };
 }
