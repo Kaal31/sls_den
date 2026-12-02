@@ -1,3 +1,19 @@
+// Host CI registration: CMake adds library_query and library_organization under
+// BUILD_TESTING AND NOT PLAYDEN_PLATFORM_PS5 (cmake/PlaydenCore.cmake). That is not
+// enough for Windows execution. Existing workflows do not run these tests on this
+// branch: windows-playden-offline.yml configures -DBUILD_TESTING=OFF;
+// windows-sls-integration.yml runs a fixed sls_* fixture list only; sls-den-macos.yml
+// would include them in the full ctest suite but triggers only on sls-manifest-integration.
+// None of the workflows run on pull requests or task/* branches.
+//
+// UI coverage gap (Phase 1): these tests cover QueryLibrary and, in
+// library_organization_test, OrganizationStore plus a test-local composition of
+// favorites / hidden / hide-demos / compat-playable. They do not exercise the shared
+// simulation UI in src/homebrew/browse.cpp (installed, imported, collection and hidden
+// scopes; installed, genre-adventure and controller-full filters; recent-played,
+// recent-added, playtime and install-size sorts; simulation_mode ASCII folding versus
+// FoldLibraryText; Home shelves). A shared filter helper is deferred to Phase 2.
+// Title-descending keeps an ascending identity tie-break; that is the intended rule.
 #include "library/query.h"
 #include <cstdio>
 #include <cstdlib>
@@ -53,6 +69,7 @@ int main(){
  Check(QueryLibrary(mixed,{},LibrarySort::AppId)==
            std::vector<GameId>({SteamId(10),SteamId(20),SteamId(80),imported,imported_street}),
        "AppId order is store then identity; demos stay visible; invalid records are dropped");
+ // Confirmed: both title sort directions keep an ascending identity tie-break.
  Check(QueryLibrary(mixed,{"PORTAL"},LibrarySort::TitleDescending)==
            std::vector<GameId>({SteamId(20),SteamId(10),imported}),
        "title-descending still uses ascending identity for equal folded titles");

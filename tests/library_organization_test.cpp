@@ -549,6 +549,11 @@ void MergePastTheLimitsKeepsTheNewestFile() {
 }  // namespace
 
 
+// These fixtures persist organization state and then compose QueryLibrary with a
+// test-local favorites / hidden / hide-demos / compat-playable filter. That composition
+// is not the shared simulation UI (browse.cpp) and does not cover installed, imported,
+// collection or hidden scopes, simulation-only filters and sorts, or Home shelves.
+// Extraction of a shared helper is deferred to Phase 2.
 void SyntheticLibraryFilterFixtures() {
   TemporaryDirectory directory;
   playden::Storage storage(directory.path());
