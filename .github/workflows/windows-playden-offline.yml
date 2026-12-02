@@ -137,6 +137,24 @@ jobs:
             if (Test-Path $startup) { Copy-Item $startup (Join-Path $logs 'sls_native_install_runner_test.startup.log'); Get-Content $startup -Tail 60 }
           }
           Write-Host 'PASS: sls_native_install_runner_test'
+      - name: Native read-only Hubcap account verification
+        if: ${{ github.ref == 'refs/heads/windows-preview-test' && steps.sls_native_install_runner_test.outcome == 'success' }}
+        shell: pwsh
+        env:
+          HUBCAP_API: ${{ secrets.HUBCAP_API }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "C:\vcpkg\installed\x64-windows\bin;" + $env:PATH
+          if ([string]::IsNullOrWhiteSpace($env:HUBCAP_API)) {
+            Write-Host 'SKIP: native Hubcap credential unavailable'
+            exit 0
+          }
+          try {
+            & 'build/windows-offline/sls_native_install_runner_test.exe' '--hubcap-account-smoke'
+            if ($LASTEXITCODE -ne 0) { throw 'Native account verification failed' }
+          } finally {
+            Remove-Item Env:HUBCAP_API -ErrorAction SilentlyContinue
+          }
       - name: Build and test sls_install_job_queue_test
         id: sls_install_job_queue_test
         continue-on-error: true

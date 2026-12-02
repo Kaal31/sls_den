@@ -4,6 +4,7 @@
 #include "steam/backend/json.h"
 #include <algorithm>
 #include <functional>
+#include <optional>
 #include <string_view>
 
 namespace playden::sls {
@@ -12,6 +13,13 @@ enum class HubcapStatus { MissingCredential, InvalidCredential, Rejected, RateLi
 struct HubcapAccountStatus {
   HubcapStatus status = HubcapStatus::Unavailable;
   bool can_make_requests = false;
+  std::optional<std::uint64_t> daily_limit;
+  std::optional<std::uint64_t> daily_usage;
+  std::optional<std::uint64_t> total_calls;
+  std::optional<std::uint64_t> Remaining() const {
+    if (!daily_limit || !daily_usage) return std::nullopt;
+    return *daily_usage >= *daily_limit ? 0 : *daily_limit - *daily_usage;
+  }
 };
 using HubcapAccountFetch = std::function<steam::HttpResponse(
     const steam::HttpRequest&, const std::atomic<bool>&)>;
@@ -57,6 +65,14 @@ inline HubcapAccountStatus CheckHubcapAccount(std::string_view key,
   const auto* allowed = parsed && parsed->is_object() ? parsed->Find("can_make_requests") : nullptr;
   std::fill(response.body.begin(), response.body.end(), 0);
   if (!allowed || !allowed->is_bool()) return {HubcapStatus::InvalidResponse};
-  return {HubcapStatus::Ready, allowed->boolean()};
+  HubcapAccountStatus status{HubcapStatus::Ready, allowed->boolean()};
+  const auto number = [&](std::string_view name) -> std::optional<std::uint64_t> {
+    const auto* value = parsed->Find(name);
+    return value && value->is_number() ? value->AsUint64() : std::nullopt;
+  };
+  status.daily_limit = number("daily_limit");
+  status.daily_usage = number("daily_usage");
+  status.total_calls = number("api_key_usage_count");
+  return status;
 }
 } // namespace playden::sls

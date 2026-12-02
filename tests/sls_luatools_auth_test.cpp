@@ -59,7 +59,7 @@ int main() {
   std::atomic<bool> cancel{false};
   int account_calls=0;
   long status=200;
-  std::string body=R"({"can_make_requests":true})";
+  std::string body=R"({"can_make_requests":true,"daily_limit":100,"daily_usage":23,"api_key_usage_count":42})";
   auto fetch=[&](const playden::steam::HttpRequest& request,const std::atomic<bool>&) {
     ++account_calls;
     assert(request.url=="https://hubcapmanifest.com/api/v1/user/stats?api_key=test%26key");
@@ -74,9 +74,13 @@ int main() {
   assert(account_calls==0);
   auto checked=CheckHubcapAccount("test&key",cancel,fetch);
   assert(checked.status==HubcapStatus::Ready && checked.can_make_requests);
+  assert(checked.Remaining()==77 && checked.total_calls==42);
   body=R"({"can_make_requests":false})";
   checked=CheckHubcapAccount("test&key",cancel,fetch);
   assert(checked.status==HubcapStatus::Ready && !checked.can_make_requests);
+  assert(!checked.Remaining());
+  HubcapAccountStatus exhausted{HubcapStatus::Ready,false,10,12,12};
+  assert(exhausted.Remaining()==0);
   body=R"({"can_make_requests":"true"})";
   assert(CheckHubcapAccount("test&key",cancel,fetch).status==HubcapStatus::InvalidResponse);
   status=401;

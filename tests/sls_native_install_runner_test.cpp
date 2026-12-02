@@ -7,6 +7,8 @@
 #include "steam/backend/steam_install_runner.h"
 #include "steam_id.h"
 #include "sls/added_game_registry.h"
+#include "sls/native_source_fetch.h"
+#include "steam/secret.h"
 
 #include <algorithm>
 #include <memory>
@@ -228,7 +230,33 @@ void NativeJournalRecovery(const fs::path& root) {
   std::cout<<"PASS: native journal recovery with fresh runner and unavailable metadata\n";
 }
 
-int main() {
+// Explicit CI-only command: the normal runner tests remain entirely synthetic.
+int NativeHubcapAccountSmoke() {
+  const char* value=std::getenv("HUBCAP_API");
+  if(!value || !*value) {
+    std::cout<<"SKIP: native Hubcap account status (credential unavailable)\n";
+    return 0;
+  }
+  std::string key(value);
+  std::atomic<bool> cancel{false};
+  HttpClient http("");
+  const auto account=sls::CheckHubcapAccountViaHttp(http,cancel,key);
+  steam::ZeroizeSecret(key);
+  if(account.status!=sls::HubcapStatus::Ready) {
+    std::cerr<<"FAIL: native Hubcap account status, category="<<static_cast<int>(account.status)<<'\n';
+    return 1;
+  }
+  const auto invalid=sls::CheckHubcapAccountViaHttp(http,cancel,"smm_"+std::string(96,'0'));
+  if(invalid.status!=sls::HubcapStatus::Rejected) {
+    std::cerr<<"FAIL: native Hubcap invalid credential rejection, category="<<static_cast<int>(invalid.status)<<'\n';
+    return 1;
+  }
+  std::cout<<"PASS: native HTTPS Hubcap account status and credential rejection\n";
+  return 0;
+}
+int main(int argc,char** argv) {
+  if(argc==2 && std::string_view(argv[1])=="--hubcap-account-smoke")
+    return NativeHubcapAccountSmoke();
   const auto base = fs::temp_directory_path() / ("sls-native-runner-" +
       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
   fs::create_directories(base);

@@ -260,10 +260,10 @@ int main(int argc,char** argv){
    if(!check || simulation.TakeHubcapAccountCheck()) {
      StartupError("Hubcap check was not dispatched exactly once");return 8;
    }
-   simulation.UpdateHubcapAccountCheck(*check,{playden::sls::HubcapStatus::Ready,false});
+   simulation.UpdateHubcapAccountCheck(*check,{playden::sls::HubcapStatus::Ready,false,100,80,100});
    const auto account_row=std::find_if(simulation.view().rows.begin(),simulation.view().rows.end(),
        [](const auto& row){return row.key=="settings-hubcap-account";});
-   if(account_row==simulation.view().rows.end() || account_row->value!="Verified · Requests unavailable"){
+   if(account_row==simulation.view().rows.end() || account_row->value!="Verified · Requests unavailable · 20/100 remaining"){
      StartupError("Hubcap account permission state missing");return 8;
    }
    simulation.UpdateHubcapAccountCheck(*check,{playden::sls::HubcapStatus::Rejected});

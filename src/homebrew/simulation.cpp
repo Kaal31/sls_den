@@ -872,6 +872,8 @@ void Simulation::UpdateHubcapAccountCheck(std::uint64_t generation,sls::HubcapAc
     case sls::HubcapStatus::Canceled: hubcap_status_="Canceled"; break;
     case sls::HubcapStatus::Ready:
         hubcap_status_=result.can_make_requests ? "Verified · Requests allowed" : "Verified · Requests unavailable";
+        if(const auto remaining=result.Remaining())
+            hubcap_status_+=" · "+std::to_string(*remaining)+"/"+std::to_string(*result.daily_limit)+" remaining";
         break;
     }
     rebuild_view();
@@ -4899,6 +4901,8 @@ void Simulation::rebuild_view() {
             // it can enter this catalogue, or it could be mislabelled as legitimate.
             // Non-Steam/imported games deliberately have no provenance badge.
             item.badge = game->id.store == Store::kSteam && state_.badge_enabled[0] ? (live() ? "LEGIT" : "STEAM") : "";
+            if(const auto app=game->id.steam_app();state_.badge_enabled[1] && app && added_game_registry_.Find(*app))
+                item.badge += item.badge.empty() ? "ADDED" : " · ADDED";
             if (state_.library.favorites.contains(game->id))
                 item.badge += item.badge.empty() ? "Favorite" : " · Favorite";
             if(const auto app=game->id.steam_app();state_.badge_enabled[2] && app && denuvo_known_.count(*app))
@@ -4920,19 +4924,23 @@ void Simulation::rebuild_view() {
         // authorization and runtime integration exists.
         for(const auto& [app_id,name]:manually_added_games_) {
             const auto id=GameId::Steam(app_id);
-            if(find_game(state_,id))continue; // Licensed entry already appears above.
+            const bool in_library=find_game(state_,id)!=nullptr;
+            if(in_library && std::none_of(games.begin(),games.end(),
+                [&](const Game* game){return game->id==id;}))continue;
             if(!state_.library.query.empty()) {
                 const auto needle=FoldLibraryText(state_.library.query);
                 if(FoldLibraryText(name).find(needle)==std::string::npos)continue;
             }
-            auto& added=row("added-game-"+std::to_string(app_id),RowKind::Action,name,"added-game-info");
-            added.subtitle="Steam App ID "+std::to_string(app_id)+" · Registered only · Not installed";
-            if(const auto* record=added_game_registry_.Find(app_id);record && !record->source_id.empty())
-                added.subtitle+=" · SLS "+record->source_id;
-            if(state_.badge_enabled[1])added.badge="ADDED";
-            auto& status=row("added-status-"+std::to_string(app_id),RowKind::Action,
-                "Preparation and fixes · "+name,"added-game-status");
-            status.subtitle="No authorized installation associated with this registration · Apply Fix unavailable";
+            if(!in_library) {
+                auto& added=row("added-game-"+std::to_string(app_id),RowKind::Action,name,"added-game-info");
+                added.subtitle="Steam App ID "+std::to_string(app_id)+" · Registered only · Not installed";
+                if(const auto* record=added_game_registry_.Find(app_id);record && !record->source_id.empty())
+                    added.subtitle+=" · SLS "+record->source_id;
+                if(state_.badge_enabled[1])added.badge="ADDED";
+                auto& status=row("added-status-"+std::to_string(app_id),RowKind::Action,
+                    "Preparation and fixes · "+name,"added-game-status");
+                status.subtitle="No authorized installation associated with this registration · Apply Fix unavailable";
+            }
             auto& discover=row("added-discover-"+std::to_string(app_id),RowKind::Action,
                 "Check SLS sources · "+name,"added-game-discover");
             const auto diagnostic=added_source_status_.find(app_id);
