@@ -2,13 +2,16 @@
 // The fake installer records calls, never retrieves or installs game content.
 #include "sls/install_job_queue.h"
 #include "sls/steam_catalog_search.h"
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
-#include <unistd.h>
+#include <system_error>
+#include <thread>
 #include <vector>
 using namespace playden;
 static void Check(bool ok,const char* why) {
@@ -34,8 +37,52 @@ static bool AcceptInstall(std::uint32_t,const std::vector<steam::DepotInfo>&,std
   return true;
 }
 
+// Portable unique temp directory with scoped (RAII) cleanup.
+class TemporaryDirectory {
+ public:
+  TemporaryDirectory() {
+    std::error_code ec;
+    const auto root=std::filesystem::temp_directory_path(ec);
+    if(ec) return;
+    static std::atomic<std::uint64_t> sequence{0};
+    const auto tid=std::hash<std::thread::id>{}(std::this_thread::get_id());
+    for(int attempt=0;attempt<128;++attempt){
+      const auto stamp=static_cast<std::uint64_t>(
+          std::chrono::steady_clock::now().time_since_epoch().count());
+      const auto n=sequence.fetch_add(1,std::memory_order_relaxed);
+      auto candidate=root/("sls-iq-"+std::to_string(stamp)+"-"+
+                           std::to_string(tid)+"-"+std::to_string(n));
+      if(std::filesystem::create_directory(candidate,ec)&&!ec){
+        path_=std::move(candidate);
+        return;
+      }
+    }
+  }
+  TemporaryDirectory(const TemporaryDirectory&)=delete;
+  TemporaryDirectory& operator=(const TemporaryDirectory&)=delete;
+  TemporaryDirectory(TemporaryDirectory&& other) noexcept : path_(std::move(other.path_)) {
+    other.path_.clear();
+  }
+  TemporaryDirectory& operator=(TemporaryDirectory&& other) noexcept {
+    if(this!=&other){Reset();path_=std::move(other.path_);other.path_.clear();}
+    return *this;
+  }
+  ~TemporaryDirectory(){Reset();}
+  const std::filesystem::path& path() const {return path_;}
+  bool ok() const {return !path_.empty();}
+ private:
+  void Reset() {
+    if(path_.empty()) return;
+    std::error_code ec;
+    std::filesystem::remove_all(path_,ec);
+    path_.clear();
+  }
+  std::filesystem::path path_;
+};
+
 // Duplicate Prepare of the same app_id must not create a second job or
 // reset an active/completed one. Distinct app_ids stay independent.
+// app_id remains the identity of this handoff model.
 static void TestDuplicateIdentifiers() {
   const auto depots_a=std::vector<steam::DepotInfo>{SyntheticDepot(400,111)};
   const auto depots_b=std::vector<steam::DepotInfo>{SyntheticDepot(400,222)};
@@ -74,8 +121,10 @@ static void TestDuplicateIdentifiers() {
   Check(queue.Find(401)==nullptr,"unknown identifier is not invented");
 }
 
-// Failed and cancelled jobs are terminal until Retry (failed only) or a
-// new Prepare replaces them. Installed jobs stay terminal.
+// Confirmed handoff-model contract: Retry works only for Failed jobs.
+// An explicitly cancelled job requires a fresh Prepare (Retry is rejected).
+// Installed jobs stay terminal here; update/reinstall uses existing flows.
+// Cancelling a Failed job is itself terminal; Retry is then unavailable.
 static void TestTerminalJobs() {
   const auto depots=std::vector<steam::DepotInfo>{SyntheticDepot(440,444)};
   const auto record=SyntheticRecord(440,"synthetic",depots);
@@ -198,8 +247,9 @@ static void TestProgressConsistency() {
         "progress is rejected once verifying");
   Check(!queue.Progress(451,10,100),"progress on an unknown job is rejected");
 
-  // Observed current semantics: a later call may change total_bytes if
-  // downloaded stays monotonic and within the new total.
+  // Confirmed contract: legitimate total-byte corrections from the native
+  // installer are allowed if progress stays monotonic and within the new total.
+  // A provisional estimate is not frozen.
   sls::HandoffJobQueue totals;
   totals.Prepare(record,depots);
   Check(totals.Submit(450,AcceptInstall) && totals.Progress(450,50,100) &&
@@ -255,8 +305,9 @@ static void TestRepeatOperations() {
         "an empty installer callback is rejected");
 }
 
-// The production queue is in-memory only. A synthetic snapshot file records
-// an interrupted active job, then a fresh queue is shown not to restore it.
+// HandoffJobQueue has no independent persistent snapshot subsystem.
+// A synthetic file records an interrupted job for documentation only; a
+// fresh queue must not restore it. Native restart recovery is separate.
 static void TestInterruptedActiveSnapshot() {
   const auto depots=std::vector<steam::DepotInfo>{SyntheticDepot(470,777)};
   const auto record=SyntheticRecord(470,"synthetic-persist",depots);
@@ -272,12 +323,9 @@ static void TestInterruptedActiveSnapshot() {
         snapshot.downloaded_bytes==75 && snapshot.total_bytes==200 &&
         snapshot.attempts==1,"in-memory copy retains interrupted progress");
 
-  const auto tmpl=(std::filesystem::temp_directory_path()/"sls-iq-XXXXXX").string();
-  std::vector<char> dir(tmpl.begin(),tmpl.end());
-  dir.push_back(0);
-  Check(mkdtemp(dir.data())!=nullptr,"synthetic snapshot uses a harmless temp dir");
-  const std::filesystem::path root{dir.data()};
-  const auto file=root/"interrupted-job.txt";
+  TemporaryDirectory directory;
+  Check(directory.ok(),"synthetic snapshot uses a unique portable temp dir");
+  const auto file=directory.path()/"interrupted-job.txt";
   {
     std::ofstream out(file);
     Check(static_cast<bool>(out),"synthetic snapshot file opens");
@@ -299,9 +347,6 @@ static void TestInterruptedActiveSnapshot() {
         lines[3]=="downloaded=75" && lines[4]=="total=200" &&
         lines[5]=="attempts=1" && lines[7]=="depot_gid=777",
         "fake persisted snapshot round-trips interrupted job fields");
-  std::error_code ec;
-  std::filesystem::remove_all(root,ec);
-  Check(!ec,"synthetic snapshot directory is removed");
 
   sls::HandoffJobQueue recovered;
   Check(recovered.Find(470)==nullptr,
