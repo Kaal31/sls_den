@@ -54,10 +54,32 @@ inline bool SaveSelection(const std::filesystem::path& path,const ProviderSelect
     std::filesystem::rename(tmp,path,ec);
 #ifdef _WIN32
     if(ec) {
-        std::error_code ignored;
-        std::filesystem::remove(path,ignored);
+        // Windows rename does not replace an existing file. Move the original
+        // aside first so a failed replacement can restore it. Never delete the
+        // live file before the new file is in place.
+        auto backup=path;
+        backup += ".sls-den-save-bak";
+        std::error_code backup_ec;
+        if(std::filesystem::exists(backup,backup_ec) && !backup_ec){
+            remove_tmp();
+            return false;
+        }
+        backup_ec.clear();
+        std::filesystem::rename(path,backup,backup_ec);
+        if(backup_ec){
+            remove_tmp();
+            return false;
+        }
         ec.clear();
         std::filesystem::rename(tmp,path,ec);
+        if(ec){
+            std::error_code restore_ec;
+            std::filesystem::rename(backup,path,restore_ec);
+            remove_tmp();
+            return false;
+        }
+        std::error_code ignored;
+        std::filesystem::remove(backup,ignored);
     }
 #endif
     if(ec){remove_tmp();return false;}

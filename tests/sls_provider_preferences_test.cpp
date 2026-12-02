@@ -1,5 +1,8 @@
 #include "sls/provider_preferences.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -8,7 +11,8 @@
 #include <iterator>
 #include <string>
 #include <string_view>
-#include <unistd.h>
+#include <system_error>
+#include <thread>
 
 namespace {
 
@@ -30,29 +34,67 @@ void Check(bool condition, const char* message) {
 class TemporaryDirectory {
  public:
   TemporaryDirectory() {
-    char pattern[] = "/tmp/sls-provider-preferences-XXXXXX";
-    const char* created = mkdtemp(pattern);
-    Check(created != nullptr, "creates a temporary test directory");
-    if (created != nullptr) {
-      path_ = created;
-    }
-  }
-
-  ~TemporaryDirectory() {
-    if (path_.empty()) {
+    std::error_code ec;
+    const auto root = fs::temp_directory_path(ec);
+    if (ec) {
+      Check(false, "resolves the process temporary directory");
       return;
     }
-    std::error_code ec;
-    fs::remove_all(path_, ec);
+    static std::atomic<std::uint64_t> sequence{0};
+    const auto tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    for (int attempt = 0; attempt < 128; ++attempt) {
+      const auto stamp = static_cast<std::uint64_t>(
+          std::chrono::steady_clock::now().time_since_epoch().count());
+      const auto n = sequence.fetch_add(1, std::memory_order_relaxed);
+      auto candidate = root / ("sls-provider-preferences-" + std::to_string(stamp) +
+                               "-" + std::to_string(tid) + "-" + std::to_string(n));
+      if (fs::create_directory(candidate, ec) && !ec) {
+        path_ = std::move(candidate);
+        break;
+      }
+    }
+    Check(!path_.empty(), "creates a unique portable temporary test directory");
   }
+
+  TemporaryDirectory(const TemporaryDirectory&) = delete;
+  TemporaryDirectory& operator=(const TemporaryDirectory&) = delete;
+  TemporaryDirectory(TemporaryDirectory&& other) noexcept : path_(std::move(other.path_)) {
+    other.path_.clear();
+  }
+  TemporaryDirectory& operator=(TemporaryDirectory&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      path_ = std::move(other.path_);
+      other.path_.clear();
+    }
+    return *this;
+  }
+
+  ~TemporaryDirectory() { Reset(); }
 
   const fs::path& path() const { return path_; }
 
   fs::path file(std::string_view name) const { return path_ / std::string(name); }
 
  private:
+  void Reset() {
+    if (path_.empty()) {
+      return;
+    }
+    std::error_code ec;
+    fs::remove_all(path_, ec);
+    path_.clear();
+  }
+
   fs::path path_;
 };
+
+// Append a suffix natively (wchar-safe on Windows). Do not build a new path
+// from a narrow encoding of path.native().
+fs::path WithNativeSuffix(fs::path path, const char* suffix) {
+  path += suffix;
+  return path;
+}
 
 void WriteBytes(const fs::path& path, std::string_view bytes) {
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -268,7 +310,7 @@ void FailureToSavePreservesUnrelatedSettings() {
   const auto sibling_original = ReadBytes(sibling);
   Check(original == "morrenus,ryuu\n" && sibling_original == "unrelated-fixture=keep\n",
         "unrelated sibling settings are left alone by a successful save");
-  Check(!fs::exists(fs::path(path.native() + ".tmp")),
+  Check(!fs::exists(WithNativeSuffix(path, ".tmp")),
         "a successful save leaves no temporary file");
 
   ProviderSelection next;
@@ -293,7 +335,7 @@ void FailureToSavePreservesUnrelatedSettings() {
             ReadBytes(nested) == "nested-unrelated\n" && ReadBytes(path) == original,
         "saving over a directory fails and preserves its contents");
 
-  const auto tmp = fs::path(path.native() + ".tmp");
+  const auto tmp = WithNativeSuffix(path, ".tmp");
   fs::create_directory(tmp);
   const auto tmp_nested = tmp / "keep-tmp.txt";
   WriteBytes(tmp_nested, "tmp-unrelated\n");
@@ -311,6 +353,8 @@ void FailureToSavePreservesUnrelatedSettings() {
             ReadBytes(sibling) == sibling_original,
         "a later successful save still preserves unrelated sibling settings");
   Check(!fs::exists(tmp), "a recovered save leaves no temporary file");
+  Check(!fs::exists(WithNativeSuffix(path, ".sls-den-save-bak")),
+        "a successful save leaves no windows replacement backup file");
 }
 
 void ParentDirectoriesAndUnicodePaths() {
@@ -339,6 +383,29 @@ void ExistingSerializationContract() {
   Check(!restored.load_disabled_csv("ryuu,unrecognized-source") &&
             !restored.enabled(0) && !restored.enabled(4),
         "invalid source preference input does not change the saved selection");
+
+  // In-memory validation must match disk: reject empty tokens and unknown IDs
+  // without mutating the previous selection. Empty CSV enables every provider.
+  // Duplicate known IDs collapse and serialize canonically.
+  ProviderSelection memory;
+  Check(memory.toggle(2), "in-memory selection is seeded before csv validation");
+  const auto before = memory.disabled_csv();
+  Check(!memory.load_disabled_csv("ryuu,") && memory.disabled_csv() == before,
+        "a trailing comma is rejected in memory without mutation");
+  Check(!memory.load_disabled_csv(",ryuu") && memory.disabled_csv() == before,
+        "a leading comma is rejected in memory without mutation");
+  Check(!memory.load_disabled_csv("ryuu,,morrenus") && memory.disabled_csv() == before,
+        "repeated commas are rejected in memory without mutation");
+  Check(!memory.load_disabled_csv("ryuu,unrecognized-source") &&
+            memory.disabled_csv() == before,
+        "an unknown id is rejected in memory without mutation");
+  Check(memory.load_disabled_csv("") && AllEnabled(memory) &&
+            memory.disabled_csv().empty(),
+        "an empty csv enables every provider");
+  Check(memory.load_disabled_csv("ryuu,ryuu,morrenus") &&
+            memory.disabled_csv() == "morrenus,ryuu" && !memory.enabled(0) &&
+            !memory.enabled(4),
+        "duplicate known ids collapse and serialize canonically");
 
   TemporaryDirectory directory;
   const auto path = directory.file("sls-den-provider-preferences-ci.ini");
