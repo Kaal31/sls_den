@@ -10,10 +10,12 @@
 #include <fstream>
 #include <iomanip>
 #include <istream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,9 +44,16 @@ enum class MetadataFreshness {
   kClockRollback   // refresh time lies in the future of `now`; age cannot be trusted
 };
 struct FreshnessPolicy {
+  // Initial global default (seven days). Injectable so a later, evidence-based
+  // per-source override is possible without changing the registry.
   std::uint64_t max_age_seconds=7ull*24*60*60;
+  // While the clock is classified kClockRollback, do not re-request a refresh more often
+  // than this after the last attempt (see RefreshDue).
+  std::uint64_t rollback_retry_seconds=60*60;
 };
-// Everything except kFresh asks the caller to refresh. Cached data stays usable meanwhile.
+// Everything except kFresh is not known-fresh. Cached data stays usable meanwhile.
+// Schedulers should use RefreshDue()/AppsNeedingRefresh(), which also throttle the
+// kClockRollback case; this predicate is only the plain classification.
 inline bool MetadataNeedsRefresh(MetadataFreshness freshness){
   return freshness!=MetadataFreshness::kFresh;
 }
@@ -56,6 +65,34 @@ inline MetadataFreshness EvaluateFreshness(const AddedGameRecord& record,std::ui
   return now-refreshed<=policy.max_age_seconds?MetadataFreshness::kFresh
                                                :MetadataFreshness::kStale;
 }
+// Whether a refresh request should be scheduled now. Clock rollback stays classified as
+// untrusted freshness and cached metadata is retained, but it must not turn into a refresh
+// request on every poll while the clock is unstable: at most one attempt per
+// policy.rollback_retry_seconds, and none while the last attempt itself lies in the future
+// of `now`. No grace period is applied to the classification itself.
+inline bool RefreshDue(const AddedGameRecord& record,std::uint64_t now,
+                       const FreshnessPolicy& policy={}) {
+  const auto freshness=EvaluateFreshness(record,now,policy);
+  if(freshness!=MetadataFreshness::kClockRollback)return MetadataNeedsRefresh(freshness);
+  const auto attempt=record.refresh.last_attempt_at;
+  if(attempt==0)return true;
+  if(attempt>now)return false;
+  return now-attempt>=policy.rollback_retry_seconds;
+}
+// Where Load() found the registry, and what became of the separately stored refresh state.
+enum class RegistrySource { kNone, kCurrent, kBackup, kRevision2, kLegacyCatalog };
+enum class RefreshStateRestore {
+  kNotApplicable,    // source carries no refresh state (v2, legacy catalog)
+  kNoSidecar,        // rev-3 file without a refresh sidecar: every record never-refreshed
+  kRestored,         // sidecar matched the registry file and was applied
+  kIgnoredStale,     // sidecar belongs to a different registry file (e.g. edited by an older build)
+  kIgnoredCorrupt,   // sidecar unreadable; registrations unaffected
+  kInlineRevision4   // read from an in-place revision-4 registry file (earlier layout)
+};
+struct LoadReport {
+  RegistrySource source=RegistrySource::kNone;
+  RefreshStateRestore refresh=RefreshStateRestore::kNotApplicable;
+};
 enum class RefreshResult {
   kRefreshed,      // new metadata applied and persisted
   kNotRegistered,  // no such registration; nothing changed
@@ -120,7 +157,7 @@ public:
                                                 const FreshnessPolicy& policy={}) const {
     std::vector<std::uint32_t> due;
     for(const auto& [app,record]:entries_)
-      if(MetadataNeedsRefresh(EvaluateFreshness(record,now,policy)))due.push_back(app);
+      if(RefreshDue(record,now,policy))due.push_back(app);
     return due;
   }
   // Applies a refresh result to a copy and publishes it through Commit(). A rejected
@@ -147,10 +184,33 @@ public:
     entries_=std::move(next.entries_);
     return true;
   }
-  // Storage slot "added-games-v3.txt" is kept for every format revision >= 3 so existing
-  // readers and fixtures find it; the header line ("SLS-ADDED-GAMES 3|4") is authoritative.
-  // Revision 4 adds per-record refresh state. Writes go to a temp file first and the
-  // previous file is only replaced once the new one is completely written.
+  const LoadReport& last_load_report() const {return load_report_;}
+  // Storage layout and downgrade/rollback strategy
+  // ----------------------------------------------
+  //  added-games-v3.txt       Registrations and metadata in the revision-3 format, exactly
+  //                           what the previous build wrote and reads. This file is the
+  //                           source of truth for WHICH games are registered, so an older
+  //                           build that only understands revision 3 keeps seeing every
+  //                           registration after a downgrade (it just does not see refresh
+  //                           times).
+  //  added-games-refresh-v4.txt  Refresh bookkeeping only, tagged with a fingerprint of the
+  //                           exact bytes of added-games-v3.txt it describes. If an older
+  //                           build rewrites the registry file, or a write is interrupted
+  //                           between the two files, the fingerprint no longer matches and
+  //                           the sidecar is ignored: every record becomes never-refreshed
+  //                           and is refreshed again. Refresh state is therefore advisory
+  //                           and can never hide, drop or resurrect a registration.
+  //  added-games-v3.bak       Previous registry file while a replace is in flight (only the
+  //                           Windows fallback path); Load() recovers from it.
+  //  added-games-v3.rev4.bak  One-time copy of an in-place revision-4 registry file written
+  //                           by the first revision-4 layout, kept before it is migrated.
+  //  added-games-v3.unreadable-N  Copy of an existing registry file that this build cannot
+  //                           parse (corrupt or a newer revision), made before Save()
+  //                           replaces it. If the copy cannot be made, Save() fails.
+  // Writes go to temp files first; nothing is published unless both temp files are complete.
+  // Registration publication is a single rename (the commit point); the sidecar is
+  // published after it. There is no fsync: like before, power loss may lose the latest
+  // commit, but not corrupt a previously published file.
   bool Save(const std::filesystem::path& root) const {
     if(root.empty())return false;
     std::error_code ec;
@@ -158,53 +218,57 @@ public:
     if(ec)return false;
     const auto target=root/"added-games-v3.txt";
     const auto temp=root/"added-games-v3.tmp";
-    {
-      std::ofstream out(temp,std::ios::binary|std::ios::trunc);
-      if(!out)return false;
-      out<<"SLS-ADDED-GAMES 4\n";
-      for(const auto& [app,record]:entries_){
-        out<<app<<' '<<std::quoted(record.title)<<' '
-           <<std::quoted(record.source_id)<<' '
-           <<record.metadata.depots.size()<<' '
-           <<record.refresh.refreshed_at<<' '<<record.refresh.last_attempt_at<<' '
-           <<record.refresh.consecutive_failures<<'\n';
-        for(const auto& depot:record.metadata.depots)
-          out<<depot.depot_id<<' '<<depot.manifest_gid<<' '
-             <<(depot.enabled?1:0)<<' '<<depot.declared_manifest_bytes<<'\n';
-      }
-      out.flush();
-      if(!out) {
-        out.close();
-        std::error_code ignored;
-        std::filesystem::remove(temp,ignored);
-        return false;
-      }
+    const auto sidecar=root/"added-games-refresh-v4.txt";
+    const auto sidecar_temp=root/"added-games-refresh-v4.tmp";
+    const auto mirror=SerializeRevision3();
+    if(!PreserveExisting(root,target))return false;
+    if(!WriteTemp(temp,mirror))return false;
+    if(!WriteTemp(sidecar_temp,SerializeRefreshSidecar(Fingerprint(mirror)))) {
+      std::filesystem::remove(temp,ec);
+      return false;
     }
-    std::filesystem::rename(temp,target,ec);
-    if(!ec)return true;
-    // Windows may refuse replacement. Preserve the original if publication fails.
-    const auto backup=root/"added-games-v3.bak";
-    std::error_code ignored;
-    std::filesystem::remove(backup,ignored);
-    ec.clear();
-    if(std::filesystem::exists(target,ignored))std::filesystem::rename(target,backup,ec);
-    if(!ec)std::filesystem::rename(temp,target,ec);
-    if(ec && std::filesystem::exists(backup,ignored))
-      std::filesystem::rename(backup,target,ignored);
-    if(!ec)std::filesystem::remove(backup,ignored);
-    else std::filesystem::remove(temp,ignored);
-    return !ec;
+    if(!PublishRegistry(temp,target,root/"added-games-v3.bak")) {
+      std::filesystem::remove(temp,ec);
+      std::filesystem::remove(sidecar_temp,ec);
+      return false;
+    }
+    // Registrations are committed. A failure below only costs refresh bookkeeping.
+    std::filesystem::rename(sidecar_temp,sidecar,ec);
+    if(ec) {
+      std::error_code ignored;
+      std::filesystem::remove(sidecar,ignored);
+      ec.clear();
+      std::filesystem::rename(sidecar_temp,sidecar,ec);
+      if(ec)std::filesystem::remove(sidecar_temp,ignored);
+    }
+    return true;
   }
-  // Load order: v3/v4 file, its backup (interrupted replace), v2 file, legacy catalog list.
-  // A failed Load leaves the in-memory registry untouched.
+  // Load order: registry file, its backup (interrupted replace), v2 file, legacy catalog
+  // list. A file that exists but cannot be parsed fails the load (no silent fallback to
+  // older data). A failed Load leaves the in-memory registry untouched.
   bool Load(const std::filesystem::path& root) {
     if(root.empty())return false;
+    LoadReport report;
     std::map<std::uint32_t,AddedGameRecord> parsed;
-    std::ifstream in(root/"added-games-v3.txt",std::ios::binary);
-    bool current=static_cast<bool>(in);
-    if(!in) { in.close(); in.clear(); in.open(root/"added-games-v3.bak",std::ios::binary); current=static_cast<bool>(in); }
-    if(!in) { in.close(); in.clear(); in.open(root/"added-games-v2.txt",std::ios::binary); }
-    if(!in) {
+    std::string bytes;
+    bool current=true;
+    // A file that exists but cannot be read (permissions, over the size cap, not a regular
+    // file) fails the load instead of silently falling back to older data.
+    int found=0;
+    const struct {const char* name;RegistrySource source;bool current;} candidates[]={
+      {"added-games-v3.txt",RegistrySource::kCurrent,true},
+      {"added-games-v3.bak",RegistrySource::kBackup,true},
+      {"added-games-v2.txt",RegistrySource::kRevision2,false}};
+    for(const auto& candidate:candidates) {
+      std::error_code probe;
+      if(!std::filesystem::exists(root/candidate.name,probe))continue;
+      if(!ReadWhole(root/candidate.name,&bytes))return false;
+      report.source=candidate.source;
+      current=candidate.current;
+      found=1;
+      break;
+    }
+    if(!found) {
       // One-time migration of the old catalog-only registration format.
       std::ifstream legacy(root/"added-games.txt",std::ios::binary);
       if(!legacy)return false;
@@ -222,8 +286,170 @@ public:
       }
       if(!legacy.eof())return false;
       entries_=std::move(parsed);
+      report.source=RegistrySource::kLegacyCatalog;
+      load_report_=report;
       return true;
     }
+    int version=0;
+    if(!Parse(bytes,current,&parsed,&version))return false;
+    if(!current)report.refresh=RefreshStateRestore::kNotApplicable;
+    else if(version>=4)report.refresh=RefreshStateRestore::kInlineRevision4;
+    else report.refresh=ApplyRefreshSidecar(root/"added-games-refresh-v4.txt",Fingerprint(bytes),&parsed);
+    entries_=std::move(parsed);
+    load_report_=report;
+    return true;
+  }
+private:
+  static constexpr std::uintmax_t kMaxFileBytes=16u*1024*1024;
+  static bool ReadWhole(const std::filesystem::path& file,std::string* out) {
+    std::error_code ec;
+    if(!std::filesystem::is_regular_file(file,ec) || ec)return false;
+    const auto size=std::filesystem::file_size(file,ec);
+    if(ec || size>kMaxFileBytes)return false;
+    std::ifstream in(file,std::ios::binary);
+    if(!in)return false;
+    std::string data((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
+    if(in.bad())return false;
+    *out=std::move(data);
+    return true;
+  }
+  static bool WriteTemp(const std::filesystem::path& temp,const std::string& body) {
+    {
+      std::ofstream out(temp,std::ios::binary|std::ios::trunc);
+      if(!out)return false;
+      out.write(body.data(),static_cast<std::streamsize>(body.size()));
+      out.flush();
+      if(out)return true;
+    }
+    std::error_code ignored;
+    std::filesystem::remove(temp,ignored);
+    return false;
+  }
+  // FNV-1a 64: detects "different file", not tampering.
+  static std::uint64_t Fingerprint(const std::string& bytes) {
+    std::uint64_t hash=1469598103934665603ull;
+    for(const unsigned char c:bytes){hash^=c;hash*=1099511628211ull;}
+    return hash;
+  }
+  std::string SerializeRevision3() const {
+    std::ostringstream out;
+    out<<"SLS-ADDED-GAMES 3\n";
+    for(const auto& [app,record]:entries_){
+      out<<app<<' '<<std::quoted(record.title)<<' '
+         <<std::quoted(record.source_id)<<' '
+         <<record.metadata.depots.size()<<'\n';
+      for(const auto& depot:record.metadata.depots)
+        out<<depot.depot_id<<' '<<depot.manifest_gid<<' '
+           <<(depot.enabled?1:0)<<' '<<depot.declared_manifest_bytes<<'\n';
+    }
+    return out.str();
+  }
+  std::string SerializeRefreshSidecar(std::uint64_t fingerprint) const {
+    std::ostringstream out;
+    out<<"SLS-ADDED-GAMES-REFRESH 1 "<<std::hex<<std::setfill('0')<<std::setw(16)<<fingerprint
+       <<std::dec<<'\n';
+    for(const auto& [app,record]:entries_) {
+      const auto& state=record.refresh;
+      if(!state.refreshed_at && !state.last_attempt_at && !state.consecutive_failures)continue;
+      out<<app<<' '<<state.refreshed_at<<' '<<state.last_attempt_at<<' '
+         <<state.consecutive_failures<<'\n';
+    }
+    return out.str();
+  }
+  // Applies the sidecar to `entries` only when it describes exactly these registry bytes.
+  // Any problem leaves the records never-refreshed; registrations are never touched.
+  static RefreshStateRestore ApplyRefreshSidecar(const std::filesystem::path& file,
+                                                 std::uint64_t fingerprint,
+                                                 std::map<std::uint32_t,AddedGameRecord>* entries) {
+    std::string bytes;
+    std::error_code ec;
+    if(!std::filesystem::exists(file,ec))return RefreshStateRestore::kNoSidecar;
+    if(!ReadWhole(file,&bytes))return RefreshStateRestore::kIgnoredCorrupt;
+    std::istringstream in(bytes);
+    std::string header;
+    if(!std::getline(in,header))return RefreshStateRestore::kIgnoredCorrupt;
+    if(!header.empty() && header.back()=='\r')header.pop_back();
+    const std::string prefix="SLS-ADDED-GAMES-REFRESH 1 ";
+    if(header.size()!=prefix.size()+16 || header.compare(0,prefix.size(),prefix)!=0)
+      return RefreshStateRestore::kIgnoredCorrupt;
+    std::uint64_t stored=0;
+    for(std::size_t i=prefix.size();i<header.size();++i) {
+      const char c=header[i];
+      int digit=-1;
+      if(c>='0'&&c<='9')digit=c-'0';
+      else if(c>='a'&&c<='f')digit=10+c-'a';
+      if(digit<0)return RefreshStateRestore::kIgnoredCorrupt;
+      stored=(stored<<4)|static_cast<std::uint64_t>(digit);
+    }
+    std::map<std::uint32_t,MetadataRefreshState> states;
+    while(true) {
+      in>>std::ws;
+      if(in.eof())break;
+      std::uint64_t app=0,refreshed=0,attempt=0,failures=0;
+      if(!ReadUnsigned(in,UINT32_MAX,&app) || !app || !ReadUnsigned(in,UINT64_MAX,&refreshed) ||
+         !ReadUnsigned(in,UINT64_MAX,&attempt) || !ReadUnsigned(in,UINT32_MAX,&failures) ||
+         !entries->count(static_cast<std::uint32_t>(app)) ||
+         !states.emplace(static_cast<std::uint32_t>(app),
+                         MetadataRefreshState{refreshed,attempt,static_cast<std::uint32_t>(failures)}).second)
+        return RefreshStateRestore::kIgnoredCorrupt;
+    }
+    if(stored!=fingerprint)return RefreshStateRestore::kIgnoredStale;
+    for(const auto& [app,state]:states)entries->at(app).refresh=state;
+    return RefreshStateRestore::kRestored;
+  }
+  // Before the registry file is replaced, keep a copy of anything this build would otherwise
+  // destroy: an unparseable or newer-revision file (quarantined), or an in-place revision-4
+  // file from the earlier layout (one-time copy). Returns false if a needed copy fails.
+  static bool PreserveExisting(const std::filesystem::path& root,const std::filesystem::path& target) {
+    std::error_code ec;
+    if(!std::filesystem::exists(target,ec)) return !ec;
+    std::string bytes;
+    if(!ReadWhole(target,&bytes))return false;   // exists but cannot be read: do not replace
+    std::map<std::uint32_t,AddedGameRecord> scratch;
+    int version=0;
+    if(Parse(bytes,true,&scratch,&version)) {
+      if(version>=4) {
+        const auto copy=root/"added-games-v3.rev4.bak";
+        if(!std::filesystem::exists(copy,ec))
+          std::filesystem::copy_file(target,copy,std::filesystem::copy_options::none,ec);
+      }
+      return true;
+    }
+    for(int n=1;n<=99;++n) {
+      const auto copy=root/("added-games-v3.unreadable-"+std::to_string(n));
+      if(std::filesystem::exists(copy,ec))continue;
+      ec.clear();
+      std::filesystem::copy_file(target,copy,std::filesystem::copy_options::none,ec);
+      return !ec;
+    }
+    return false;
+  }
+  static bool PublishRegistry(const std::filesystem::path& temp,const std::filesystem::path& target,
+                              const std::filesystem::path& backup) {
+    std::error_code ec;
+    std::filesystem::rename(temp,target,ec);
+    if(!ec) {
+      // A leftover backup from an interrupted replace is now obsolete.
+      std::filesystem::remove(backup,ec);
+      return true;
+    }
+    // Windows may refuse replacement. Preserve the original if publication fails.
+    std::error_code ignored;
+    std::filesystem::remove(backup,ignored);
+    ec.clear();
+    if(std::filesystem::exists(target,ignored))std::filesystem::rename(target,backup,ec);
+    if(!ec)std::filesystem::rename(temp,target,ec);
+    if(ec && std::filesystem::exists(backup,ignored))
+      std::filesystem::rename(backup,target,ignored);
+    if(!ec)std::filesystem::remove(backup,ignored);
+    return !ec;
+  }
+  // Parses a registry file. `current` selects revisions 3/4 (registry file or its backup)
+  // versus revision 2. Never mutates anything but *out, and only on success.
+  static bool Parse(const std::string& bytes,bool current,
+                    std::map<std::uint32_t,AddedGameRecord>* out,int* version_out) {
+    std::map<std::uint32_t,AddedGameRecord> parsed;
+    std::istringstream in(bytes);
     std::string header;
     if(!std::getline(in,header))return false;
     // Binary input preserves the CR in Windows CRLF line endings.
@@ -267,10 +493,10 @@ public:
       }
       parsed.emplace(entry.app_id,std::move(entry));
     }
-    entries_=std::move(parsed);
+    *out=std::move(parsed);
+    if(version_out)*version_out=version;
     return true;
   }
-private:
   // Strict decimal token: rejects signs, whitespace-embedded values and overflow
   // (operator>> would silently wrap "-1" to UINT64_MAX).
   static bool ReadUnsigned(std::istream& in,std::uint64_t max,std::uint64_t* value) {
@@ -298,5 +524,6 @@ private:
     return has_manifest;
   }
   std::map<std::uint32_t,AddedGameRecord> entries_;
+  LoadReport load_report_;
 };
 } // namespace playden::sls

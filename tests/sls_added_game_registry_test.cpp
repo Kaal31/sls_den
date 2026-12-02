@@ -6,6 +6,9 @@
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <iomanip>
+#include <vector>
+#include <map>
 using namespace playden::sls;
 static void Check(bool ok,const char* msg){if(!ok){std::cerr<<"FAIL: "<<msg<<"\n";std::exit(1);}}
 
@@ -65,8 +68,9 @@ static void RunFreshnessTests() {
   Check(legacy.ApplyRefresh(620,"sushi",Meta(620,777),t0)&&
         legacy.Freshness(620,t0+kDay)==MetadataFreshness::kFresh&&
         legacy.Find(620)->metadata.depots[0].manifest_gid==777,"v2 entry can be refreshed");
-  Check(legacy.Save(root)&&Slurp(root/"added-games-v3.txt").rfind("SLS-ADDED-GAMES 4\n",0)==0,
-        "save writes revision 4");
+  Check(legacy.Save(root)&&Slurp(root/"added-games-v3.txt").rfind("SLS-ADDED-GAMES 3\n",0)==0&&
+        Slurp(root/"added-games-refresh-v4.txt").rfind("SLS-ADDED-GAMES-REFRESH 1 ",0)==0,
+        "save writes a revision-3 registry file plus a refresh sidecar");
   std::filesystem::remove(root/"added-games-v2.txt",ec);
   for(const std::string eol : {"\n","\r\n"}) {
     WriteFile(root/"added-games-v3.txt","SLS-ADDED-GAMES 3"+eol+"620 \"Portal 2\" \"sushi\" 1"+eol+"621 123456 1 4096"+eol+
@@ -104,8 +108,12 @@ static void RunFreshnessTests() {
         "refresh state restored exactly");
   Check(restarted.AppsNeedingRefresh(t0+kDay)==std::vector<std::uint32_t>({20,30}),
         "stale and never-refreshed apps listed in app-id order");
+  // Decision: rollback stays "untrusted" (classified, cached data retained) but is not turned
+  // into a refresh request on every poll: app 10's last attempt (t0) lies in the future of
+  // now=t0-1, so only the stale (20) and never-refreshed (30) apps are due.
   Check(restarted.Freshness(10,t0-1)==MetadataFreshness::kClockRollback&&
-        restarted.AppsNeedingRefresh(t0-1).size()==3,"rollback after restart asks for refresh");
+        restarted.AppsNeedingRefresh(t0-1)==std::vector<std::uint32_t>({20,30}),
+        "rollback after restart is retained but not re-requested while the clock is unstable");
   Check(!restarted.Freshness(99,t0),"unregistered app has no freshness");
   Check(restarted.RefreshAndCommit(10,"sushi",Meta(10,3),t0-1,root)==RefreshResult::kRefreshed&&
         restarted.Freshness(10,t0-1)==MetadataFreshness::kFresh,"successful refresh repairs rolled-back clock");
@@ -203,6 +211,250 @@ static void RunFreshnessTests() {
   std::filesystem::remove_all(root,ec);
   std::cout<<"PASS: metadata freshness, refresh state, migration and failure retention\n";
 }
+// ---- Downgrade compatibility, migration and interrupted-write recovery ------------------
+// A faithful copy of the revision-3 reader shipped before freshness tracking (the grammar
+// the previous build used for added-games-v3.txt). It stands in for "the user downgrades".
+struct Rev3Depot {std::uint64_t id,gid;int enabled;std::uint64_t bytes;};
+struct Rev3Game {std::string title,source;std::vector<Rev3Depot> depots;};
+static bool Rev3Read(const std::filesystem::path& root,std::map<std::uint64_t,Rev3Game>* out) {
+  std::ifstream in(root/"added-games-v3.txt",std::ios::binary);
+  if(!in)return false;
+  std::string header;
+  if(!std::getline(in,header))return false;
+  if(!header.empty()&&header.back()=='\r')header.pop_back();
+  if(header!="SLS-ADDED-GAMES 3")return false;   // the old build rejects any other revision
+  std::map<std::uint64_t,Rev3Game> parsed;
+  while(true) {
+    in>>std::ws;
+    if(in.eof())break;
+    std::uint64_t app=0;std::size_t count=0;Rev3Game game;
+    if(!(in>>app>>std::quoted(game.title)>>std::quoted(game.source)>>count)||!app||count>4096||parsed.count(app))return false;
+    for(std::size_t i=0;i<count;++i) {
+      Rev3Depot depot{};
+      if(!(in>>depot.id>>depot.gid>>depot.enabled>>depot.bytes)||!depot.id)return false;
+      game.depots.push_back(depot);
+    }
+    parsed.emplace(app,std::move(game));
+  }
+  *out=std::move(parsed);
+  return true;
+}
+// What an old build does on its next save: rewrite the registry file in revision 3 and
+// delete any leftover backup. It knows nothing about the refresh sidecar.
+static void Rev3Write(const std::filesystem::path& root,const std::map<std::uint64_t,Rev3Game>& games) {
+  std::ofstream out(root/"added-games-v3.txt",std::ios::binary|std::ios::trunc);
+  out<<"SLS-ADDED-GAMES 3\n";
+  for(const auto& [app,game]:games) {
+    out<<app<<' '<<std::quoted(game.title)<<' '<<std::quoted(game.source)<<' '<<game.depots.size()<<'\n';
+    for(const auto& d:game.depots)out<<d.id<<' '<<d.gid<<' '<<d.enabled<<' '<<d.bytes<<'\n';
+  }
+  std::error_code ignored;
+  std::filesystem::remove(root/"added-games-v3.bak",ignored);
+}
+static bool Exists(const std::filesystem::path& p){std::error_code ec;return std::filesystem::exists(p,ec);}
+
+static void RunDowngradeAndRecoveryTests() {
+  constexpr std::uint64_t kDay=24ull*60*60;
+  constexpr std::uint64_t t0=1700000000;
+  const auto root=std::filesystem::temp_directory_path()/"sls-registry-downgrade-ci";
+  std::error_code ec;
+  const auto fresh_dir=[&]{std::filesystem::remove_all(root,ec);std::filesystem::create_directories(root,ec);};
+  const auto make=[&](AddedGameRegistry* reg) {
+    Check(reg->Upsert(10,"Synthetic A")&&reg->Upsert(20,"Synthetic B")&&reg->Upsert(30,"Synthetic C"),"register");
+    Check(reg->ApplyRefresh(10,"sushi",Meta(10,1),t0)&&reg->ApplyRefresh(20,"sushi",Meta(20,2),t0-30*kDay),"refresh");
+    Check(reg->RecordRefreshFailure(20,t0+5),"failure");
+  };
+
+  // 1. Downgrade: a revision-3-only build still sees every registration and depot.
+  fresh_dir();
+  AddedGameRegistry registry;
+  make(&registry);
+  Check(registry.Save(root),"save");
+  std::map<std::uint64_t,Rev3Game> old_view;
+  Check(Rev3Read(root,&old_view)&&old_view.size()==3&&old_view.at(10).title=="Synthetic A"&&
+        old_view.at(20).source=="sushi"&&old_view.at(20).depots.size()==1&&old_view.at(20).depots[0].gid==2&&
+        old_view.at(20).depots[0].bytes==512&&old_view.at(30).depots.empty(),
+        "revision-3 reader sees all registrations and metadata after a revision-4 save");
+  AddedGameRegistry back;
+  Check(back.Load(root)&&back.last_load_report().source==RegistrySource::kCurrent&&
+        back.last_load_report().refresh==RefreshStateRestore::kRestored&&
+        back.Find(20)->refresh.consecutive_failures==1&&back.Find(10)->refresh.refreshed_at==t0,
+        "revision-4 build restores refresh state next to the revision-3 file");
+
+  // 2. Downgrade, edit, upgrade again: the older build's edits win, nothing is discarded,
+  //    refresh state is dropped (never-refreshed) and cached metadata is retained.
+  auto edited=old_view;
+  edited[40]=Rev3Game{"Added by old build","",{}};
+  edited.erase(30);
+  Rev3Write(root,edited);
+  AddedGameRegistry upgraded;
+  Check(upgraded.Load(root)&&upgraded.entries().size()==3&&upgraded.Find(10)&&upgraded.Find(20)&&
+        upgraded.Find(40)&&!upgraded.Find(30)&&upgraded.Find(40)->title=="Added by old build",
+        "registrations changed by an older build survive the upgrade, removals stay removed");
+  Check(upgraded.last_load_report().refresh==RefreshStateRestore::kIgnoredStale&&
+        upgraded.Find(20)->metadata.depots[0].manifest_gid==2&&upgraded.Find(20)->source_id=="sushi"&&
+        upgraded.Freshness(10,t0)==MetadataFreshness::kNeverRefreshed&&
+        upgraded.AppsNeedingRefresh(t0)==std::vector<std::uint32_t>({10,20,40}),
+        "stale refresh sidecar ignored, metadata kept, records queued for refresh");
+  Check(upgraded.Save(root),"save after upgrade");
+  AddedGameRegistry again;
+  Check(again.Load(root)&&again.last_load_report().refresh==RefreshStateRestore::kRestored&&again.entries().size()==3,
+        "sidecar is consistent again after the next save");
+
+  // 3. In-place revision-4 file written by the first revision-4 layout migrates losslessly,
+  //    keeping a one-time byte-identical copy that the earlier build can still read.
+  fresh_dir();
+  const std::string rev4=
+    "SLS-ADDED-GAMES 4\n"
+    "10 \"Synthetic A\" \"sushi\" 1 1700000000 1700000000 0\n11 777 1 512\n"
+    "20 \"Synthetic B\" \"sushi\" 1 1697408000 1700000005 2\n21 2 1 512\n"
+    "30 \"Synthetic C\" \"\" 0 0 0 0\n";
+  WriteFile(root/"added-games-v3.txt",rev4);
+  AddedGameRegistry migrated;
+  Check(migrated.Load(root)&&migrated.last_load_report().refresh==RefreshStateRestore::kInlineRevision4&&
+        migrated.Find(20)->refresh.consecutive_failures==2&&migrated.Find(10)->metadata.depots[0].manifest_gid==777,
+        "in-place revision 4 loads with its refresh state");
+  Check(migrated.Save(root)&&Slurp(root/"added-games-v3.rev4.bak")==rev4&&
+        Slurp(root/"added-games-v3.txt").rfind("SLS-ADDED-GAMES 3\n",0)==0,"migration keeps a revision-4 copy and writes revision 3");
+  AddedGameRegistry after_migration;
+  Check(after_migration.Load(root)&&after_migration.last_load_report().refresh==RefreshStateRestore::kRestored&&
+        after_migration.Find(20)->refresh.last_attempt_at==t0+5&&after_migration.Find(20)->refresh.refreshed_at==1697408000&&
+        after_migration.Find(10)->refresh.refreshed_at==t0&&after_migration.entries().size()==3,
+        "migrated refresh state identical after restart");
+  Check(Rev3Read(root,&old_view)&&old_view.size()==3,"older build reads the migrated file");
+  WriteFile(root/"added-games-v3.rev4.bak","marker");
+  Check(after_migration.Save(root)&&Slurp(root/"added-games-v3.rev4.bak")=="marker","existing revision-4 copy is never overwritten");
+
+  // 4. A file this build cannot parse (future revision or corrupt) is quarantined before
+  //    Save replaces it, and Save refuses if the copy cannot be made.
+  fresh_dir();
+  const std::string future="SLS-ADDED-GAMES 5\n10 \"Future\" \"x\" 0 some new fields\n";
+  WriteFile(root/"added-games-v3.txt",future);
+  AddedGameRegistry fresh;
+  Check(!fresh.Load(root)&&fresh.entries().empty(),"future revision not loaded");
+  Check(fresh.Upsert(1,"New game")&&fresh.Save(root)&&Slurp(root/"added-games-v3.unreadable-1")==future&&
+        Slurp(root/"added-games-v3.txt").rfind("SLS-ADDED-GAMES 3\n",0)==0,
+        "unreadable registry file preserved before it is replaced");
+  const std::string corrupt="SLS-ADDED-GAMES 3\n620 \"Portal 2\" \"sushi\" 1\nnot-a-depot\n";
+  WriteFile(root/"added-games-v3.txt",corrupt);
+  Check(fresh.Save(root)&&Slurp(root/"added-games-v3.unreadable-2")==corrupt&&
+        Slurp(root/"added-games-v3.unreadable-1")==future,"second quarantine does not overwrite the first");
+  WriteFile(root/"added-games-v3.txt",future);
+  for(int n=1;n<=99;++n)std::filesystem::create_directories(root/("added-games-v3.unreadable-"+std::to_string(n)),ec);
+  Check(!fresh.Save(root)&&Slurp(root/"added-games-v3.txt")==future&&!Exists(root/"added-games-v3.tmp"),
+        "Save refuses to replace an unreadable file it cannot preserve");
+
+  // 5. Interrupted replace (Windows fallback path): file absent, backup holds the previous
+  //    complete state, temp holds the unpublished new one. The previous state wins.
+  fresh_dir();
+  AddedGameRegistry old_state;
+  make(&old_state);
+  Check(old_state.Save(root),"save previous state");
+  std::filesystem::rename(root/"added-games-v3.txt",root/"added-games-v3.bak",ec);
+  AddedGameRegistry newer=old_state;
+  Check(newer.Upsert(50,"Unpublished")&&!ec,"prepare newer state");
+  WriteFile(root/"added-games-v3.tmp","SLS-ADDED-GAMES 3\n(complete but unpublished)\n");
+  AddedGameRegistry recovered;
+  Check(recovered.Load(root)&&recovered.last_load_report().source==RegistrySource::kBackup&&
+        recovered.entries().size()==3&&!recovered.Find(50)&&
+        recovered.last_load_report().refresh==RefreshStateRestore::kRestored&&
+        recovered.Find(20)->refresh.consecutive_failures==1,
+        "interrupted replace recovers the previous registrations and their refresh state");
+  Check(recovered.Upsert(60,"After recovery")&&recovered.Save(root)&&!Exists(root/"added-games-v3.bak")&&
+        !Exists(root/"added-games-v3.tmp")&&Exists(root/"added-games-v3.txt"),
+        "next save publishes the file and removes the obsolete backup and temp");
+  AddedGameRegistry final_state;
+  Check(final_state.Load(root)&&final_state.last_load_report().source==RegistrySource::kCurrent&&
+        final_state.Find(60)&&final_state.entries().size()==4,"recovered state persisted");
+  // A stale backup next to a good registry file is never preferred, and Save clears it.
+  WriteFile(root/"added-games-v3.bak","SLS-ADDED-GAMES 3\n1 \"Stale\" \"\" 0\n");
+  AddedGameRegistry prefer;
+  Check(prefer.Load(root)&&!prefer.Find(1)&&prefer.Find(60),"stale backup ignored while the registry file exists");
+  Check(prefer.Save(root)&&!Exists(root/"added-games-v3.bak"),"save removes a stale backup even when no rename fallback is needed");
+
+  // 6. Interrupted save between the two files: new registrations, old sidecar.
+  fresh_dir();
+  AddedGameRegistry a;
+  make(&a);
+  Check(a.Save(root),"save A");
+  const auto sidecar_a=Slurp(root/"added-games-refresh-v4.txt");
+  Check(a.Upsert(70,"Added later")&&a.Save(root),"save B");
+  WriteFile(root/"added-games-refresh-v4.txt",sidecar_a);   // crash before the sidecar was published
+  AddedGameRegistry crashed;
+  Check(crashed.Load(root)&&crashed.entries().size()==4&&crashed.Find(70)&&
+        crashed.last_load_report().refresh==RefreshStateRestore::kIgnoredStale&&
+        crashed.Freshness(10,t0)==MetadataFreshness::kNeverRefreshed,
+        "stale sidecar after an interrupted save never hides a registration");
+  // Corrupt, truncated or foreign sidecars degrade to never-refreshed, never to data loss.
+  const char* bad_sidecars[]={
+    "", "garbage\n", "SLS-ADDED-GAMES-REFRESH 1 zzzzzzzzzzzzzzzz\n", "SLS-ADDED-GAMES-REFRESH 2 0000000000000000\n",
+    "SLS-ADDED-GAMES-REFRESH 1 0000000000000000\n10 1 2\n",           // truncated record
+    "SLS-ADDED-GAMES-REFRESH 1 0000000000000000\n999 1 2 3\n",         // not registered
+    "SLS-ADDED-GAMES-REFRESH 1 0000000000000000\n10 -1 2 3\n"};        // negative must not wrap
+  for(const char* body:bad_sidecars) {
+    WriteFile(root/"added-games-refresh-v4.txt",body);
+    AddedGameRegistry degraded;
+    Check(degraded.Load(root)&&degraded.entries().size()==4&&degraded.Find(20)->metadata.depots[0].manifest_gid==2&&
+          degraded.Freshness(10,t0)==MetadataFreshness::kNeverRefreshed&&
+          degraded.last_load_report().refresh!=RefreshStateRestore::kRestored,"bad sidecar degrades safely");
+  }
+  std::filesystem::remove(root/"added-games-refresh-v4.txt",ec);
+  AddedGameRegistry no_sidecar;
+  Check(no_sidecar.Load(root)&&no_sidecar.last_load_report().refresh==RefreshStateRestore::kNoSidecar&&no_sidecar.entries().size()==4,
+        "missing sidecar is not an error");
+
+  // 7. Failure atomicity of the two-file save.
+  fresh_dir();
+  AddedGameRegistry live;
+  make(&live);
+  Check(live.Save(root),"baseline save");
+  const auto stored=Slurp(root/"added-games-v3.txt");
+  const auto stored_sidecar=Slurp(root/"added-games-refresh-v4.txt");
+  AddedGameRegistry changed=live;
+  Check(changed.Upsert(80,"Never published")&&changed.RecordRefreshFailure(10,t0+9),"prepare change");
+  std::filesystem::create_directory(root/"added-games-refresh-v4.tmp",ec);   // sidecar temp cannot be written
+  Check(!changed.Save(root)&&Slurp(root/"added-games-v3.txt")==stored&&Slurp(root/"added-games-refresh-v4.txt")==stored_sidecar&&
+        !Exists(root/"added-games-v3.tmp"),"sidecar temp failure publishes nothing");
+  std::filesystem::remove_all(root/"added-games-refresh-v4.tmp",ec);
+  std::filesystem::create_directory(root/"added-games-v3.tmp",ec);           // registry temp cannot be written
+  Check(!changed.Save(root)&&Slurp(root/"added-games-v3.txt")==stored&&Slurp(root/"added-games-refresh-v4.txt")==stored_sidecar&&
+        !Exists(root/"added-games-refresh-v4.tmp"),"registry temp failure publishes nothing");
+  std::filesystem::remove_all(root/"added-games-v3.tmp",ec);
+  // Sidecar publication blocked after the registry file is committed: registrations are
+  // saved, refresh state degrades to never-refreshed, temp files are cleaned up.
+  std::filesystem::remove(root/"added-games-refresh-v4.txt",ec);
+  std::filesystem::create_directories(root/"added-games-refresh-v4.txt"/"blocker",ec);
+  Check(changed.Save(root)&&!Exists(root/"added-games-refresh-v4.tmp"),"registrations commit even if the sidecar cannot be published");
+  AddedGameRegistry degraded;
+  Check(degraded.Load(root)&&degraded.Find(80)&&degraded.entries().size()==4&&
+        degraded.last_load_report().refresh==RefreshStateRestore::kIgnoredCorrupt&&
+        degraded.Freshness(10,t0)==MetadataFreshness::kNeverRefreshed,"blocked sidecar costs only refresh state");
+  std::filesystem::remove_all(root/"added-games-refresh-v4.txt",ec);
+
+  // 8. Clock-rollback policy: classified as untrusted, cached data kept, but no refresh
+  //    storm while the clock is unstable.
+  AddedGameRecord rec;
+  rec.refresh={t0+kDay,t0+kDay,0};
+  const FreshnessPolicy policy;   // 7 days, 1 h rollback retry
+  Check(EvaluateFreshness(rec,t0,policy)==MetadataFreshness::kClockRollback&&!RefreshDue(rec,t0,policy),
+        "attempt in the future of now: rollback is not re-requested");
+  rec.refresh.last_attempt_at=0;
+  Check(RefreshDue(rec,t0,policy),"rollback with no recorded attempt allows exactly one");
+  rec.refresh.last_attempt_at=t0-60;
+  Check(!RefreshDue(rec,t0,policy)&&!RefreshDue(rec,t0+3539,policy)&&RefreshDue(rec,t0-60+3600,policy),
+        "rollback retries are spaced by rollback_retry_seconds");
+  FreshnessPolicy quick;quick.rollback_retry_seconds=10;
+  Check(RefreshDue(rec,t0-60+10,quick),"retry interval is injectable");
+  rec.refresh={t0-8*kDay,t0-8*kDay,0};
+  Check(RefreshDue(rec,t0,policy),"stale data is still due immediately (no grace period)");
+  rec.refresh={t0-kDay,t0-kDay,0};
+  Check(!RefreshDue(rec,t0,policy),"fresh data is not due");
+  Check(policy.max_age_seconds==7*kDay,"default maximum age stays seven days");
+
+  std::filesystem::remove_all(root,ec);
+  std::cout<<"PASS: revision-4 downgrade, migration and interrupted-write recovery\n";
+}
+
 int main(){
   const auto root=std::filesystem::temp_directory_path()/"sls-registry-v2-ci";
   std::error_code ec;
@@ -282,6 +534,7 @@ int main(){
           "explicit LF/CRLF V3 load");
   }
   RunFreshnessTests();
+  RunDowngradeAndRecoveryTests();
   std::filesystem::remove_all(root,ec);
   std::cout<<"PASS: added-game migration, provenance, persistence and isolation\n";
 }
