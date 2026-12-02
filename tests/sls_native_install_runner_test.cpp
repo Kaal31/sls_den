@@ -191,7 +191,19 @@ void NativeJournalRecovery(const fs::path& root) {
   first_requests.store(0);second_requests.store(0);
   {
     auto runner=make_runner();
+    std::string install_category, install_detail;
+    runner->SetLog([&](std::uint32_t, const char* step, const char* category, const char* detail) {
+      if (std::string(step) == "install") { install_category = category; install_detail = detail; }
+    });
     const auto result=runner->Install(SteamId(400),root.generic_string(),cancel,{},{});
+    if (!result.ok) {
+      std::cerr << "RECOVERY diagnostic: failure=" << result.failure
+                << " retry=" << result.retry_later << " canceled=" << result.canceled
+                << " provider_requests=" << provider_requests
+                << " access_requests=" << access_requests
+                << " install_category=" << install_category
+                << " install_detail=" << install_detail << '\\n';
+    }
     Check(result.ok && provider_requests==2 && access_requests==2,
           "fresh runner resumes despite metadata outage");
   }
