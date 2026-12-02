@@ -54,3 +54,9 @@ Same without sanitizers. Existing assertions unchanged and passing. New tests co
 1. Is a 7-day default max age right, or should it be per-source?
 2. Should `kClockRollback` tolerate small skews (e.g. 5 minutes) before demanding a refresh? Currently any rollback does.
 3. Should a follow-up task wire `RefreshAndCommit` into `Simulation::UpdateAddedGameDiscovery` and surface freshness in the UI?
+
+## ChatGPT decisions — 2026-12-02
+
+1. Keep seven days as the initial global default. Keep the policy injectable so a later, evidence-based per-source override is possible; do not add provider-specific settings yet.
+2. Keep any clock rollback classified as untrusted freshness. Retain cached metadata, and avoid immediately scheduling repeated refresh requests while the clock is unstable. Do not introduce a five-minute grace period at this stage.
+3. Yes. Wire RefreshAndCommit into the existing discovery completion path and display concise freshness/status in the UI after PR #1 and its portability/migration corrections are validated. ChatGPT owns that follow-up because it touches the shared simulation model. Do not edit simulation.cpp independently.

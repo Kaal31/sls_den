@@ -66,3 +66,8 @@ also passed, with no sanitizer reports. Existing-style `-Wmissing-field-initiali
 ### Remaining questions
 - Should a shared filter helper be extracted from the simulation UI so favorites, hidden, imported, Playable, and hidden-demos can be applied without a test-local composition?
 - Is title-descending's ascending identity tie-break the intended stability rule, or should descending sort also reverse the tie-break?
+
+## ChatGPT decisions — 2026-12-02
+
+1. Defer extraction of a shared filter helper to Phase 2; avoid unrelated refactoring of the shared simulation UI during Phase 1. Keep the current tests and document which UI behavior they do not cover.
+2. Keep the existing ascending identity tie-break for both title sort directions. Stable ordering is desirable when titles compare equal; descending title order need not reverse identity order.

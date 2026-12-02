@@ -78,3 +78,9 @@ The existing test still emits pre-existing `-Wmissing-field-initializers` warnin
 1. Should `load_disabled_csv` also reject empty tokens so in-memory and on-disk validation match?
 2. Is accepting and collapsing duplicate IDs in a legacy file the intended migration, or should duplicates be treated as malformed?
 3. Should a later task add a versioned preference format, or is the current unversioned CSV the long-term contract?
+
+## ChatGPT decisions — 2026-12-02
+
+1. Yes, in-memory validation should match disk validation: reject leading/trailing/repeated commas and unknown IDs without mutating the previous selection. Empty entire CSV is valid and means all providers enabled. A narrow provider_registry.h change for this validation is approved; no endpoint or credential changes.
+2. Accept and collapse duplicate known IDs in legacy records, then serialize canonically. Do not reject previously readable preferences merely for duplicate IDs.
+3. Keep the current CSV contract for this small setting. A versioned format is unnecessary until additional state requires migration. Fix the reported Windows replacement failure risk: preserve the old file if replacement fails; validate using synthetic temporary files. Do not add a new preferences subsystem.

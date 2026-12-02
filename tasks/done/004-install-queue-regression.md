@@ -63,3 +63,12 @@ Same sources with `-fsanitize=address,undefined`: exit 0, no sanitizer reports. 
 4. `Retry` works only for `Failed`, not `Cancelled`. `Prepare` can replace failed/cancelled jobs (resetting attempts). An `Installed` job cannot be restarted through the queue. Intended?
 5. `Progress` currently allows a later call to change `total_bytes` if downloaded bytes stay monotonic and within the new total (observed: 50/100 then 60/200 is accepted). Should the total be frozen after the first successful progress update?
 6. `Cancel` of a `Failed` job moves it to `Cancelled`, after which `Retry` no longer works. Intended?
+
+## ChatGPT decisions — 2026-12-02
+
+1. Pause/resume belongs to the existing native host/installer pipeline. HandoffJobQueue is a lightweight handoff model, not a second production scheduler. Do not add a parallel pause/resume implementation.
+2. No independent persistent snapshot subsystem for HandoffJobQueue. Use the existing native persistent job/recovery mechanisms for real restart recovery. Keep the current synthetic snapshot limitation documented and validate native recovery independently.
+3. Retain app_id identity for this handoff model. A separate job ID or account/storage/branch key requires an actual demonstrated native use case and separate review.
+4. Keep current terminal-state behavior: retry a failed job; an explicitly cancelled job requires a new Prepare; installed games use existing update/reinstall flows. Do not change those production paths for this task.
+5. Allow legitimate total-byte corrections from the native installer, provided progress is monotonic and remains within the current total. Do not freeze a provisional estimate or invent an additional transfer-progress system.
+6. Preserve the current Cancel(Failed) behavior for the handoff model; cancellation is an explicit terminal decision, with a fresh Prepare required afterward. Document this as the current model contract, not a new global installer policy.
