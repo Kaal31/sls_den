@@ -1,5 +1,6 @@
 #include "sls/luatools_auth.h"
 #include "sls/luatools_session_record.h"
+#include "sls/account_renewal.h"
 #include "sls/hubcap_account_status.h"
 #include <cassert>
 #include <string>
@@ -114,6 +115,47 @@ int main() {
   assert(DecodeLuatoolsSessionRecord(encoded,&restored));
   assert(restored.session.refresh_token.empty()&&!restored.received_at);
   assert(AssessLuatoolsSessionTiming(restored.session,restored.received_at,1100)==Timing::UnknownExpiry);
+  // Account renewal scheduling uses an explicit fake clock and callbacks.
+  // It is not connected to live provider transport or the installer.
+  using Renewal=AccountRenewalStatus;
+  AccountRenewal lifecycle;
+  unsigned renew_count=0,save_count=0;
+  bool save_ok=false,renew_ok=true;
+  auto renew=[&](const LuatoolsSession& prior,LuatoolsSession* out){
+    ++renew_count;
+    assert(prior.refresh_token=="fixture-refresh");
+    if(!renew_ok)return false;
+    *out={"fixture-rotated-access","fixture-rotated-refresh",3600};
+    return true;
+  };
+  auto save=[&](const LuatoolsSessionRecord& record){
+    ++save_count;
+    assert(record.session.refresh_token=="fixture-rotated-refresh");
+    assert(record.received_at==1040);
+    return save_ok;
+  };
+  assert(lifecycle.Tick(1000,renew,save)==Renewal::NoSession);
+  lifecycle.Load({{"manual","",0},std::nullopt});
+  assert(lifecycle.Tick(1000,renew,save)==Renewal::UnknownExpiry);
+  lifecycle.Load({{"manual","",100},1000});
+  assert(lifecycle.Tick(1100,renew,save)==Renewal::ReauthenticationRequired);
+  lifecycle.Load(original);
+  assert(lifecycle.Tick(1039,renew,save)==Renewal::Fresh);
+  assert(lifecycle.Tick(1040,renew,save)==Renewal::SaveFailed);
+  assert(lifecycle.HasPendingSave()&&renew_count==1&&save_count==1);
+  assert(lifecycle.Tick(1041,renew,save)==Renewal::Deferred);
+  save_ok=true;
+  assert(lifecycle.Tick(1100,renew,save)==Renewal::Renewed);
+  assert(!lifecycle.HasPendingSave()&&renew_count==1&&save_count==2);
+  assert(lifecycle.Tick(1101,renew,save)==Renewal::Fresh);
+  assert(lifecycle.Tick(1000,renew,save)==Renewal::Deferred);
+  lifecycle.Load(original);
+  renew_ok=false;
+  assert(lifecycle.Tick(1040,renew,save)==Renewal::RefreshFailed);
+  assert(lifecycle.Tick(1041,renew,save)==Renewal::Deferred);
+  assert(renew_count==2&&save_count==2);
+  lifecycle.Reset();
+  assert(lifecycle.Tick(1100,renew,save)==Renewal::NoSession);
   std::atomic<bool> cancel{false};
   int account_calls=0;
   long status=200;
