@@ -594,12 +594,14 @@ InstallOutcome DepotInstaller::Run(const StoredSession& session, const InstallTa
   {
     const std::string list_path = target.install_root + "/" + kFileList;
     FILE* list = std::fopen((list_path + ".tmp").c_str(), "w");
-    if (!list) return fail(InstallError::kStorage, "cannot write file list");
+    if (!list) return fail(InstallError::kStorage, "cannot open file-list temporary file");
     for (const auto& [key, placement] : placements)
       if (!placement.file->is_symlink())
         std::fprintf(list, "%c\t%s\n", placement.file->is_directory() ? 'd' : 'f', placement.file->path.c_str());
-    if (std::fclose(list) != 0 || !ReplaceInstallMetadata(list_path + ".tmp", list_path))
-      return fail(InstallError::kStorage, "cannot write file list");
+    if (std::fclose(list) != 0)
+      return fail(InstallError::kStorage, "cannot flush file-list temporary file");
+    if (!ReplaceInstallMetadata(list_path + ".tmp", list_path))
+      return fail(InstallError::kStorage, "cannot replace install file list");
   }
   std::string journal_header = "#v2 ";
   for (std::size_t index = 0; index < access.grants.size(); ++index) {
