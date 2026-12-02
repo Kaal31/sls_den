@@ -860,16 +860,21 @@ void Simulation::UpdateAddedGameSourceStatus(std::uint32_t app_id,std::string st
 
 void Simulation::UpdateAddedGameDiscovery(std::uint32_t app_id,const sls::Resolution& result) {
     if(!manually_added_games_.count(app_id))return;
-    if(result.ok && added_game_registry_.ApplyDiscovery(app_id,result.source_id,result.metadata)){
-        SaveAddedGames();
+    auto next=added_game_registry_;
+    if(result.ok && next.ApplyDiscovery(app_id,result.source_id,result.metadata)){
+        if(!CommitAddedGames(std::move(next))){
+            UpdateAddedGameSourceStatus(app_id,"Unable to save SLS metadata · Previous data retained");
+            return;
+        }
         UpdateAddedGameSourceStatus(app_id,
             "SLS: "+result.source_id+" · "+std::to_string(result.metadata.depots.size())+
             " depot records · Metadata only, authorization unverified");
     } else UpdateAddedGameSourceStatus(app_id,"No usable SLS manifest · Check providers or retry");
 }
-void Simulation::SaveAddedGames() const {
-    if(sls_source_preference_path_.empty())return;
-    (void)added_game_registry_.Save(sls_source_preference_path_.parent_path());
+bool Simulation::CommitAddedGames(sls::AddedGameRegistry next) {
+    if(!sls_source_preference_path_.empty() && sls_source_preference_path_.parent_path().empty())
+        return false;
+    return added_game_registry_.Commit(std::move(next),sls_source_preference_path_.parent_path());
 }
 
 void Simulation::SetFixListings(std::uint32_t app_id, sls::FixDiscoveryResult result) {
@@ -6933,12 +6938,15 @@ void Simulation::activate() {
                 [&](const auto& entry){return std::to_string(entry.first)==value;});
             if(hit!=manually_added_games_.end()) {
                 if(remove) {
-                    added_source_status_.erase(hit->first);
-                    if(pending_added_source_request_==hit->first) pending_added_source_request_.reset();
-                    added_game_registry_.Erase(hit->first);
-                    manually_added_games_.erase(hit);
-                    SaveAddedGames();
-                    push_notice({"added-game-removed","Manual Lua Den registration removed; Steam ownership was unchanged.","",false,0,true});
+                    auto next=added_game_registry_;
+                    if(!next.Erase(hit->first) || !CommitAddedGames(std::move(next))) {
+                        push_notice({"added-game-failed","Unable to save registration removal.","",false,0,true});
+                    } else {
+                        added_source_status_.erase(hit->first);
+                        if(pending_added_source_request_==hit->first) pending_added_source_request_.reset();
+                        manually_added_games_.erase(hit);
+                        push_notice({"added-game-removed","Manual Lua Den registration removed; Steam ownership was unchanged.","",false,0,true});
+                    }
                 } else {
                     push_notice({"added-game-status",hit->second+" · Registered in Lua Den, not Steam-owned. Install and launch require verified content access.","",false,0,true});
                 }
@@ -6952,13 +6960,15 @@ void Simulation::activate() {
             const auto hit=std::find_if(catalog_search_results_.titles.begin(),catalog_search_results_.titles.end(),
                 [&](const sls::SteamCatalogTitle& t){return std::to_string(t.app_id)==value;});
             if(hit!=catalog_search_results_.titles.end()) {
-                if(!added_game_registry_.Upsert(hit->app_id,hit->name)) {
-                    push_notice({"added-game-failed","Unable to register this public catalog entry.","",false,0,true});
+                auto next=added_game_registry_;
+                if(added_game_registry_.Find(hit->app_id)) {
+                    push_notice({"added-game-saved",hit->name+" is already registered in Lua Den.","",false,0,true});
+                } else if(!next.Upsert(hit->app_id,hit->name) || !CommitAddedGames(std::move(next))) {
+                    push_notice({"added-game-failed","Unable to register or save this public catalog entry.","",false,0,true});
                 } else {
                     manually_added_games_[hit->app_id]=hit->name;
-                    SaveAddedGames();
+                    push_notice({"added-game-saved",hit->name+" added to Lua Den. This does not grant a Steam license or install game files.","",false,0,true});
                 }
-                push_notice({"added-game-saved",hit->name+" added to Lua Den. This does not grant a Steam license or install game files.","",false,0,true});
             }
         }
     }

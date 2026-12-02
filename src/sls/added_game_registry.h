@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -39,8 +40,10 @@ public:
     if(!record || source.empty() || source.size()>128 || metadata.app_id!=app ||
        metadata.depots.size()>4096)return false;
     bool has_manifest=false;
+    std::set<std::uint32_t> seen;
     for(const auto& depot:metadata.depots) {
-      if(!depot.depot_id)return false;
+      if(!depot.depot_id || !seen.insert(depot.depot_id).second ||
+         depot.declared_manifest_bytes>1024*1024)return false;
       has_manifest |= depot.manifest_gid!=0;
     }
     if(!has_manifest)return false;
@@ -50,6 +53,13 @@ public:
     return true;
   }
   bool Erase(std::uint32_t app){return entries_.erase(app)>0;}
+  // Publish a proposed snapshot before replacing the active in-memory registry.
+  // Empty storage path is reserved for ephemeral fixture use.
+  bool Commit(AddedGameRegistry next,const std::filesystem::path& root) {
+    if(!root.empty() && !next.Save(root))return false;
+    entries_=std::move(next.entries_);
+    return true;
+  }
   bool Save(const std::filesystem::path& root) const {
     if(root.empty())return false;
     std::error_code ec;

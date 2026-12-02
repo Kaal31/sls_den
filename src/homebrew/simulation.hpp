@@ -926,7 +926,7 @@ private:
     sls::AddedGameRegistry added_game_registry_;
     std::optional<std::uint32_t> pending_added_source_request_;
     std::map<std::uint32_t,std::string> added_source_status_;
-    void SaveAddedGames() const;
+    bool CommitAddedGames(sls::AddedGameRegistry next);
     std::set<std::uint32_t> denuvo_known_;
     std::map<std::uint32_t,std::string> protondb_ratings_;
     std::size_t catalog_display_page_ = 0;

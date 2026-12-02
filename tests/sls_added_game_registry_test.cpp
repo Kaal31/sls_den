@@ -33,6 +33,18 @@ int main(){
         "restart restores exact discovery provenance and depot IDs");
   Check(!restored.ApplyDiscovery(620,"spoof",ManifestMetadata{999,{{621,7,true}}}),
         "cross-app metadata rejected");
+  auto invalid=metadata;
+  invalid.depots.push_back(metadata.depots.front());
+  Check(!restored.ApplyDiscovery(620,"duplicate",invalid) &&
+        restored.Find(620)->source_id=="sushi","duplicate metadata rejected without mutation");
+  auto replacement=restored;
+  Check(replacement.Upsert(800,"Synthetic extra"),"prepare registry change");
+  const auto blocked=root/"not-a-directory";
+  {std::ofstream file(blocked);file<<"blocked";}
+  Check(!restored.Commit(replacement,blocked) && !restored.Find(800),
+        "failed snapshot save leaves active registry unchanged");
+  Check(restored.Commit(replacement,root) && restored.Find(800),
+        "successful snapshot save publishes active registry");
   Check(restored.Erase(620)&&restored.Save(root),"unregister game");
   AddedGameRegistry after_removal;
   Check(after_removal.Load(root)&&!after_removal.Find(620)&&after_removal.Find(730),

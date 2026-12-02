@@ -2,6 +2,11 @@
 #include <string>
 
 namespace playden::sls {
+HubcapAccountStatus CheckHubcapAccountViaHttp(steam::HttpClient& client,
+    const std::atomic<bool>& cancel, std::string_view key) {
+  return CheckHubcapAccount(key, cancel, [&client](const steam::HttpRequest& request,
+      const std::atomic<bool>& stop) { return client.Perform(request, stop); });
+}
 SourceFetch MakeNativeSourceFetch(steam::HttpClient& client,
                                  const std::atomic<bool>& cancel) {
   return [&client, &cancel](const std::string& url, std::string* payload, std::string* error) {

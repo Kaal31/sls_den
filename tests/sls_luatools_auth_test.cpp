@@ -1,4 +1,5 @@
 #include "sls/luatools_auth.h"
+#include "sls/hubcap_account_status.h"
 #include <cassert>
 #include <string>
 int main() {
@@ -55,5 +56,38 @@ int main() {
       return true;
     },&renewed));
   assert(renewed.access_token=="new-access");
-
+  std::atomic<bool> cancel{false};
+  int account_calls=0;
+  long status=200;
+  std::string body=R"({"can_make_requests":true})";
+  auto fetch=[&](const playden::steam::HttpRequest& request,const std::atomic<bool>&) {
+    ++account_calls;
+    assert(request.url=="https://hubcapmanifest.com/api/v1/user/stats?api_key=test%26key");
+    assert(!request.allow_plain_http && request.max_response_bytes==65536);
+    playden::steam::HttpResponse response;
+    response.status_code=status;
+    response.body.assign(body.begin(),body.end());
+    return response;
+  };
+  assert(CheckHubcapAccount("",cancel,fetch).status==HubcapStatus::MissingCredential);
+  assert(CheckHubcapAccount("bad\nkey",cancel,fetch).status==HubcapStatus::InvalidCredential);
+  assert(account_calls==0);
+  auto checked=CheckHubcapAccount("test&key",cancel,fetch);
+  assert(checked.status==HubcapStatus::Ready && checked.can_make_requests);
+  body=R"({"can_make_requests":false})";
+  checked=CheckHubcapAccount("test&key",cancel,fetch);
+  assert(checked.status==HubcapStatus::Ready && !checked.can_make_requests);
+  body=R"({"can_make_requests":"true"})";
+  assert(CheckHubcapAccount("test&key",cancel,fetch).status==HubcapStatus::InvalidResponse);
+  status=401;
+  assert(CheckHubcapAccount("test&key",cancel,fetch).status==HubcapStatus::Rejected);
+  status=429;
+  assert(CheckHubcapAccount("test&key",cancel,fetch).status==HubcapStatus::RateLimited);
+  status=302;
+  assert(CheckHubcapAccount("test&key",cancel,fetch).status==HubcapStatus::Unavailable);
+  status=503;
+  assert(CheckHubcapAccount("test&key",cancel,fetch).status==HubcapStatus::Unavailable);
+  cancel=true;
+  assert(CheckHubcapAccount("test&key",cancel,fetch).status==HubcapStatus::Canceled);
+  assert(account_calls==7);
 }
