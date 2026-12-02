@@ -15,4 +15,20 @@ FixResult InspectConfigFix(const std::filesystem::path& game_root,
                            const std::filesystem::path& relative);
 FixResult RestoreConfigFix(const std::filesystem::path& game_root,
                            const std::filesystem::path& relative);
+
+// Test-only persistence faults. Production callers must leave this unset.
+// Each armed fault is consumed by the next Apply or Restore that reaches it.
+namespace testing {
+enum class ConfigFixFault {
+  None,
+  AfterOriginalBackup,
+  AfterCreatedMarker,
+  AfterAppliedSnapshot,
+  AfterTempWrite,
+  FirstReplaceRename,
+  AllReplaceRenames,
+  RestoreBackupRename
+};
+void SetPersistenceFault(ConfigFixFault fault);
+}
 }

@@ -7,6 +7,12 @@ namespace playden::sls {
 namespace {
 namespace fs=std::filesystem;
 constexpr std::uintmax_t kMaxBytes=1024*1024;
+testing::ConfigFixFault g_fault=testing::ConfigFixFault::None;
+bool TakeFault(testing::ConfigFixFault fault) {
+  if(g_fault!=fault)return false;
+  g_fault=testing::ConfigFixFault::None;
+  return true;
+}
 bool SafePath(const fs::path& root,const fs::path& relative,fs::path* target) {
   if(root.empty()||relative.empty()||relative.is_absolute()||relative.has_root_name())return false;
   for(const auto& piece:relative)if(piece==".."||piece=="."||piece.empty())return false;
@@ -25,6 +31,33 @@ bool SafePath(const fs::path& root,const fs::path& relative,fs::path* target) {
   *target=candidate;
   return true;
 }
+struct Sidecars {
+  fs::path backup,created,applied,temp,replace_staging,restore_staging;
+};
+Sidecars MakeSidecars(const fs::path& target) {
+  const auto s=target.string();
+  return {fs::path(s+".lua-den-original"),
+          fs::path(s+".lua-den-created"),
+          fs::path(s+".lua-den-applied"),
+          fs::path(s+".lua-den-temp"),
+          fs::path(s+".lua-den-replace-staging"),
+          fs::path(s+".lua-den-restore-staging")};
+}
+void RemoveQuietly(const fs::path& path) {
+  std::error_code ignore;
+  fs::remove(path,ignore);
+}
+// Drop artifacts created by a failed Apply. Never deletes the live target.
+void RollbackApply(const Sidecars& sc,bool remove_backup,bool remove_created,
+                   bool remove_applied,bool remove_temp) {
+  if(remove_temp)RemoveQuietly(sc.temp);
+  if(remove_applied)RemoveQuietly(sc.applied);
+  if(remove_created)RemoveQuietly(sc.created);
+  if(remove_backup)RemoveQuietly(sc.backup);
+}
+}
+void testing::SetPersistenceFault(testing::ConfigFixFault fault) {
+  g_fault=fault;
 }
 FixResult ApplyConfigFix(const fs::path& root,const fs::path& relative,std::string_view text){
   if(text.size()>kMaxBytes)return FixResult::TooLarge;
@@ -35,69 +68,97 @@ FixResult ApplyConfigFix(const fs::path& root,const fs::path& relative,std::stri
   if(ec)return FixResult::IoError;
   if(target_exists && fs::is_directory(target,ec))return FixResult::UnsafePath;
   if(ec)return FixResult::IoError;
-  const auto backup=fs::path(target.string()+".lua-den-original");
-  const auto created=fs::path(target.string()+".lua-den-created");
-  const auto applied=fs::path(target.string()+".lua-den-applied");
-  const auto temp=fs::path(target.string()+".lua-den-temp");
-  const auto replace_staging=fs::path(target.string()+".lua-den-replace-staging");
-  const auto restore_staging=fs::path(target.string()+".lua-den-restore-staging");
+  const auto sc=MakeSidecars(target);
   // Check for interrupted transactions BEFORE producing a backup or marker.
   // Refuse to overwrite any sidecar that might contain recovery data.
-  for(const auto& sidecar : {temp,replace_staging,restore_staging}) {
+  for(const auto& sidecar : {sc.temp,sc.replace_staging,sc.restore_staging}) {
     if(fs::exists(sidecar,ec))return FixResult::Conflict;
     if(ec)return FixResult::IoError;
     if(fs::is_symlink(sidecar,ec))return FixResult::UnsafePath;
     if(ec && ec!=std::errc::no_such_file_or_directory)return FixResult::IoError;
     ec.clear();
   }
-  for(const auto& sidecar : {backup,created,applied}) {
+  for(const auto& sidecar : {sc.backup,sc.created,sc.applied}) {
     if(fs::is_symlink(sidecar,ec))return FixResult::UnsafePath;
     if(ec && ec!=std::errc::no_such_file_or_directory)return FixResult::IoError;
     ec.clear();
   }
-  if(fs::exists(backup,ec)||fs::exists(created,ec)||fs::exists(applied,ec))return FixResult::AlreadyApplied;
+  const bool has_backup=fs::exists(sc.backup,ec);
   if(ec)return FixResult::IoError;
+  const bool has_created=fs::exists(sc.created,ec);
+  if(ec)return FixResult::IoError;
+  const bool has_applied=fs::exists(sc.applied,ec);
+  if(ec)return FixResult::IoError;
+  if(has_applied && !has_backup && !has_created)return FixResult::Conflict;
+  if(has_backup||has_created||has_applied)return FixResult::AlreadyApplied;
   const bool existed=fs::exists(target,ec);
   if(ec)return FixResult::IoError;
+  bool made_backup=false,made_created=false,made_applied=false,made_temp=false;
+  auto fail=[&](){
+    RollbackApply(sc,made_backup,made_created,made_applied,made_temp);
+    return FixResult::IoError;
+  };
   if(existed) {
     if(!fs::is_regular_file(target,ec)||ec||fs::file_size(target,ec)>kMaxBytes||ec)return FixResult::UnsafePath;
-    fs::copy_file(target,backup,fs::copy_options::none,ec);
+    fs::copy_file(target,sc.backup,fs::copy_options::none,ec);
     if(ec)return FixResult::IoError;
+    made_backup=true;
+    if(TakeFault(testing::ConfigFixFault::AfterOriginalBackup))return fail();
   } else {
     fs::create_directories(target.parent_path(),ec);
     if(ec)return FixResult::IoError;
     if(!SafePath(root,relative,&target))return FixResult::UnsafePath;
-    std::ofstream marker(created,std::ios::binary);
+    std::ofstream marker(sc.created,std::ios::binary);
     if(!marker)return FixResult::IoError;
+    made_created=true;
+    if(TakeFault(testing::ConfigFixFault::AfterCreatedMarker))return fail();
   }
   // Snapshot exactly what was applied, so Unfix refuses to overwrite changes.
   // Refuse stale/foreign sidecars rather than truncating them.
-  if(fs::exists(temp,ec)||fs::exists(applied,ec))return FixResult::Conflict;
-  if(ec)return FixResult::IoError;
-  {std::ofstream snapshot(applied,std::ios::binary|std::ios::trunc);
-   if(!snapshot)return FixResult::IoError;
+  if(fs::exists(sc.temp,ec)||fs::exists(sc.applied,ec)) {
+    fail();
+    return ec?FixResult::IoError:FixResult::Conflict;
+  }
+  if(ec)return fail();
+  {std::ofstream snapshot(sc.applied,std::ios::binary|std::ios::trunc);
+   if(!snapshot)return fail();
    snapshot.write(text.data(),static_cast<std::streamsize>(text.size()));
-   snapshot.flush();if(!snapshot)return FixResult::IoError;}
-  {std::ofstream out(temp,std::ios::binary|std::ios::trunc);
-   if(!out)return FixResult::IoError;
+   snapshot.flush();if(!snapshot)return fail();}
+  made_applied=true;
+  if(TakeFault(testing::ConfigFixFault::AfterAppliedSnapshot))return fail();
+  {std::ofstream out(sc.temp,std::ios::binary|std::ios::trunc);
+   if(!out)return fail();
    out.write(text.data(),static_cast<std::streamsize>(text.size()));
-   out.flush();if(!out)return FixResult::IoError;}
+   out.flush();if(!out)return fail();}
+  made_temp=true;
+  if(TakeFault(testing::ConfigFixFault::AfterTempWrite))return fail();
   // Existing file remains protected in the backup until restore.
-  fs::rename(temp,target,ec);
-  if(ec) {
+  const bool fail_all=TakeFault(testing::ConfigFixFault::AllReplaceRenames);
+  const bool fail_first=fail_all||TakeFault(testing::ConfigFixFault::FirstReplaceRename);
+  if(!fail_first) {
+    fs::rename(sc.temp,target,ec);
+  }
+  if(fail_first || ec) {
     // Never remove an existing user file before a replacement is safely staged.
-    const auto staging=fs::path(target.string()+".lua-den-replace-staging");
+    const auto& staging=sc.replace_staging;
     std::error_code staging_error;
     if(!fs::exists(target,staging_error) || staging_error ||
-       fs::exists(staging,staging_error) || staging_error)return FixResult::IoError;
+       fs::exists(staging,staging_error) || staging_error)return fail();
     fs::rename(target,staging,staging_error);
-    if(staging_error)return FixResult::IoError;
-    ec.clear();
-    fs::rename(temp,target,ec);
-    if(ec) {
+    if(staging_error)return fail();
+    auto recover_target=[&](){
       std::error_code recovery;
       fs::rename(staging,target,recovery);
-      return FixResult::IoError;
+    };
+    if(fail_all) {
+      recover_target();
+      return fail();
+    }
+    ec.clear();
+    fs::rename(sc.temp,target,ec);
+    if(ec) {
+      recover_target();
+      return fail();
     }
     fs::remove(staging,staging_error);
     if(staging_error)return FixResult::IoError;
@@ -107,25 +168,27 @@ FixResult ApplyConfigFix(const fs::path& root,const fs::path& relative,std::stri
 FixResult InspectConfigFix(const fs::path& root,const fs::path& relative) {
   fs::path target;
   if(!SafePath(root,relative,&target))return FixResult::UnsafePath;
-  const auto backup=fs::path(target.string()+".lua-den-original");
-  const auto created=fs::path(target.string()+".lua-den-created");
-  const auto applied=fs::path(target.string()+".lua-den-applied");
+  const auto sc=MakeSidecars(target);
   std::error_code ec;
-  const bool has_backup=fs::exists(backup,ec);
+  const bool has_backup=fs::exists(sc.backup,ec);
   if(ec)return FixResult::IoError;
-  const bool has_created=fs::exists(created,ec);
+  const bool has_created=fs::exists(sc.created,ec);
   if(ec)return FixResult::IoError;
-  if(!has_backup && !has_created)return FixResult::NotApplied;
-  if(!fs::is_regular_file(applied,ec)||ec||fs::is_symlink(applied,ec)||ec)
+  if(!has_backup && !has_created) {
+    const bool has_applied=fs::exists(sc.applied,ec);
+    if(ec)return FixResult::IoError;
+    return has_applied?FixResult::Conflict:FixResult::NotApplied;
+  }
+  if(!fs::is_regular_file(sc.applied,ec)||ec||fs::is_symlink(sc.applied,ec)||ec)
      return FixResult::Conflict;
   if(!fs::is_regular_file(target,ec)||ec||fs::is_symlink(target,ec)||ec)
      return FixResult::Conflict;
   const auto actual_size=fs::file_size(target,ec);
   if(ec)return FixResult::IoError;
-  const auto expected_size=fs::file_size(applied,ec);
+  const auto expected_size=fs::file_size(sc.applied,ec);
   if(ec)return FixResult::IoError;
   if(actual_size>kMaxBytes||expected_size>kMaxBytes)return FixResult::Conflict;
-  std::ifstream actual(target,std::ios::binary),expected(applied,std::ios::binary);
+  std::ifstream actual(target,std::ios::binary),expected(sc.applied,std::ios::binary);
   if(!actual||!expected)return FixResult::IoError;
   return std::equal(std::istreambuf_iterator<char>(actual),std::istreambuf_iterator<char>(),
                     std::istreambuf_iterator<char>(expected),std::istreambuf_iterator<char>())
@@ -134,49 +197,76 @@ FixResult InspectConfigFix(const fs::path& root,const fs::path& relative) {
 FixResult RestoreConfigFix(const fs::path& root,const fs::path& relative){
   fs::path target;
   if(!SafePath(root,relative,&target))return FixResult::UnsafePath;
-  const auto backup=fs::path(target.string()+".lua-den-original");
-  const auto created=fs::path(target.string()+".lua-den-created");
-  const auto applied=fs::path(target.string()+".lua-den-applied");
+  const auto sc=MakeSidecars(target);
   std::error_code ec;
-  if(!fs::exists(backup,ec)&&!fs::exists(created,ec))return ec?FixResult::IoError:FixResult::NotApplied;
+  const bool has_backup=fs::exists(sc.backup,ec);
   if(ec)return FixResult::IoError;
-  if(!fs::is_regular_file(applied,ec)||ec||fs::is_symlink(applied,ec)||ec)return FixResult::Conflict;
-  if(!fs::is_regular_file(target,ec)||ec||fs::is_symlink(target,ec)||ec)return FixResult::Conflict;
-  if(fs::file_size(target,ec)>kMaxBytes||ec||fs::file_size(applied,ec)>kMaxBytes||ec)return FixResult::Conflict;
-  // Windows refuses deletion of an applied snapshot still held open here.
-  // Scope input streams so they close before restoration modifies these paths.
-  {
-    std::ifstream actual(target,std::ios::binary),expected(applied,std::ios::binary);
-    if(!actual||!expected)return FixResult::IoError;
-    if(!std::equal(std::istreambuf_iterator<char>(actual),std::istreambuf_iterator<char>(),
-                   std::istreambuf_iterator<char>(expected),std::istreambuf_iterator<char>()))
-       return FixResult::Conflict;
+  const bool has_created=fs::exists(sc.created,ec);
+  if(ec)return FixResult::IoError;
+  if(!has_backup && !has_created) {
+    const bool has_applied=fs::exists(sc.applied,ec);
+    if(ec)return FixResult::IoError;
+    return has_applied?FixResult::Conflict:FixResult::NotApplied;
   }
-  if(fs::exists(backup,ec)) {
-    if(fs::is_symlink(backup,ec)||ec||!fs::is_regular_file(backup,ec)||ec)return FixResult::UnsafePath;
-    // Windows cannot replace an open destination with rename. Stage the
-    // applied target first, then roll back if installing the backup fails.
-    const auto staging=fs::path(target.string()+".lua-den-restore-staging");
-    if(fs::exists(staging,ec))return FixResult::Conflict;
-    if(ec)return FixResult::IoError;
-    fs::rename(target,staging,ec);
-    if(ec)return FixResult::IoError;
-    fs::rename(backup,target,ec);
-    if(ec) {
-      std::error_code recovery;
-      fs::rename(staging,target,recovery);
-      return FixResult::IoError;
+  const bool target_exists=fs::exists(target,ec);
+  if(ec)return FixResult::IoError;
+  if(target_exists) {
+    if(!fs::is_regular_file(sc.applied,ec)||ec||fs::is_symlink(sc.applied,ec)||ec)return FixResult::Conflict;
+    if(!fs::is_regular_file(target,ec)||ec||fs::is_symlink(target,ec)||ec)return FixResult::Conflict;
+    if(fs::file_size(target,ec)>kMaxBytes||ec||fs::file_size(sc.applied,ec)>kMaxBytes||ec)return FixResult::Conflict;
+    // Windows refuses deletion of an applied snapshot still held open here.
+    // Scope input streams so they close before restoration modifies these paths.
+    {
+      std::ifstream actual(target,std::ios::binary),expected(sc.applied,std::ios::binary);
+      if(!actual||!expected)return FixResult::IoError;
+      if(!std::equal(std::istreambuf_iterator<char>(actual),std::istreambuf_iterator<char>(),
+                     std::istreambuf_iterator<char>(expected),std::istreambuf_iterator<char>()))
+         return FixResult::Conflict;
     }
-    fs::remove(staging,ec);
+  } else if(!has_backup) {
+    // A created file was already removed. Drop leftover markers only.
+    fs::remove(sc.created,ec);
     if(ec)return FixResult::IoError;
-    fs::remove(applied,ec);
+    fs::remove(sc.applied,ec);
     return ec?FixResult::IoError:FixResult::Restored;
   }
-  if(fs::exists(created,ec)) {
-    fs::remove(target,ec);if(ec)return FixResult::IoError;
-    fs::remove(created,ec);
+  if(has_backup) {
+    if(fs::is_symlink(sc.backup,ec)||ec||!fs::is_regular_file(sc.backup,ec)||ec)return FixResult::UnsafePath;
+    if(fs::file_size(sc.backup,ec)>kMaxBytes||ec)return FixResult::Conflict;
+    if(target_exists) {
+      // Windows cannot replace an open destination with rename. Stage the
+      // applied target first, then roll back if installing the backup fails.
+      if(fs::exists(sc.restore_staging,ec))return FixResult::Conflict;
+      if(ec)return FixResult::IoError;
+      fs::rename(target,sc.restore_staging,ec);
+      if(ec)return FixResult::IoError;
+      const bool fail_restore=TakeFault(testing::ConfigFixFault::RestoreBackupRename);
+      if(!fail_restore)fs::rename(sc.backup,target,ec);
+      if(fail_restore || ec) {
+        std::error_code recovery;
+        fs::rename(sc.restore_staging,target,recovery);
+        return FixResult::IoError;
+      }
+      fs::remove(sc.restore_staging,ec);
+      if(ec)return FixResult::IoError;
+    } else {
+      fs::create_directories(target.parent_path(),ec);
+      if(ec)return FixResult::IoError;
+      fs::rename(sc.backup,target,ec);
+      if(ec)return FixResult::IoError;
+    }
+    fs::remove(sc.applied,ec);
     if(ec)return FixResult::IoError;
-    fs::remove(applied,ec);
+    fs::remove(sc.created,ec);
+    return ec?FixResult::IoError:FixResult::Restored;
+  }
+  if(has_created) {
+    if(target_exists) {
+      fs::remove(target,ec);if(ec)return FixResult::IoError;
+    }
+    fs::remove(sc.created,ec);
+    if(ec)return FixResult::IoError;
+    fs::remove(sc.applied,ec);
     return ec?FixResult::IoError:FixResult::Restored;
   }
   return FixResult::NotApplied;
