@@ -56,6 +56,41 @@ int main() {
       return true;
     },&renewed));
   assert(renewed.access_token=="new-access");
+  // Deterministic account timing: unknown expiry is never treated as fresh.
+  using Timing=LuatoolsSessionTiming;
+  const LuatoolsSession timed{"synthetic-access","synthetic-refresh",100};
+  assert(AssessLuatoolsSessionTiming({},1000,1000)==Timing::Missing);
+  assert(AssessLuatoolsSessionTiming(timed,std::nullopt,1000)==Timing::UnknownExpiry);
+  assert(AssessLuatoolsSessionTiming({"synthetic","",0},1000,1000)==Timing::UnknownExpiry);
+  assert(AssessLuatoolsSessionTiming({"synthetic","",86401},1000,1000)==Timing::UnknownExpiry);
+  assert(AssessLuatoolsSessionTiming(timed,1000,999)==Timing::InvalidClock);
+  assert(AssessLuatoolsSessionTiming(timed,1000,1039)==Timing::Fresh);
+  assert(AssessLuatoolsSessionTiming(timed,1000,1040)==Timing::RenewalDue);
+  assert(AssessLuatoolsSessionTiming(timed,1000,1099)==Timing::RenewalDue);
+  assert(AssessLuatoolsSessionTiming(timed,1000,1100)==Timing::Expired);
+  assert(AssessLuatoolsSessionTiming(timed,1000,1101)==Timing::Expired);
+  assert(AssessLuatoolsSessionTiming(timed,1000,1099,0)==Timing::Fresh);
+  assert(!ParseLuatoolsSession(R"({"access_token":"abc\r\ndef"})",&renewed));
+  assert(!ParseLuatoolsSession(R"({"access_token":"valid","refresh_token":"bad token"})",&renewed));
+  assert(renewed.access_token=="new-access");
+  int invalid_refresh_calls=0;
+  assert(!RefreshLuatoolsSession({"access","bad\nrefresh",100},
+    [&](std::string_view,std::string_view,std::string*) {
+      ++invalid_refresh_calls;return true;
+    },&renewed));
+  assert(invalid_refresh_calls==0);
+  assert(!RefreshLuatoolsSession(prior,
+    [](std::string_view,std::string_view,std::string* response) {
+      *response=R"({"access_token":"discarded"})";return false;
+    },&renewed));
+  assert(renewed.access_token=="new-access" && renewed.refresh_token=="previous-refresh");
+  auto in_place=timed;
+  assert(RefreshLuatoolsSession(in_place,
+    [](std::string_view,std::string_view,std::string* response) {
+      *response=R"({"access_token":"rotated-access","expires_in":300})";return true;
+    },&in_place));
+  assert(in_place.access_token=="rotated-access" && in_place.refresh_token=="synthetic-refresh");
+  assert(AssessLuatoolsSessionTiming(in_place,2000,2000)==Timing::Fresh);
   std::atomic<bool> cancel{false};
   int account_calls=0;
   long status=200;

@@ -4,6 +4,9 @@
 // Production hosts provide a TLS-verifying POST callback and protected session storage.
 #include "steam/backend/json.h"
 #include <functional>
+#include <cstdint>
+#include <optional>
+#include "steam/secret.h"
 #include <algorithm>
 #include <utility>
 #include <string>
@@ -15,6 +18,29 @@ struct LuatoolsSession {
   std::string refresh_token;
   int expires_in=0;
 };
+// Account-session timing only. A stored token or timing result is not proof of
+// provider authentication or game/content access. The caller supplies the clock;
+// the model never performs network requests or persists credentials.
+enum class LuatoolsSessionTiming { Missing, UnknownExpiry, InvalidClock,
+                                   Fresh, RenewalDue, Expired };
+inline LuatoolsSessionTiming AssessLuatoolsSessionTiming(
+    const LuatoolsSession& session, std::optional<std::uint64_t> received_at,
+    std::uint64_t now, std::uint64_t renewal_lead=60) {
+  if(session.access_token.empty())return LuatoolsSessionTiming::Missing;
+  if(!received_at || session.expires_in<=0 || session.expires_in>86400)
+    return LuatoolsSessionTiming::UnknownExpiry;
+  if(now<*received_at)return LuatoolsSessionTiming::InvalidClock;
+  const auto elapsed=now-*received_at;
+  const auto lifetime=static_cast<std::uint64_t>(session.expires_in);
+  if(elapsed>=lifetime)return LuatoolsSessionTiming::Expired;
+  if(lifetime-elapsed<=renewal_lead)return LuatoolsSessionTiming::RenewalDue;
+  return LuatoolsSessionTiming::Fresh;
+}
+inline bool ValidLuatoolsToken(std::string_view token) {
+  if(token.empty() || token.size()>8192)return false;
+  for(unsigned char c:token)if(c<33 || c>126)return false;
+  return true;
+}
 using LuatoolsPost = std::function<bool(std::string_view url,std::string_view body,
                                          std::string* response)>;
 inline bool ValidBotCode(std::string_view code) {
@@ -30,15 +56,17 @@ inline bool ParseLuatoolsSession(std::string_view response,LuatoolsSession* outp
   const auto* session=parsed->Find("session");
   if(!session || !session->is_object())session=&*parsed;
   const auto* access=session->Find("access_token");
-  if(!access || !access->is_string() || access->text().empty() ||
-     access->text().size()>8192)return false;
+  if(!access || !access->is_string() || !ValidLuatoolsToken(access->text()))return false;
   const auto* refresh=session->Find("refresh_token");
-  if(refresh && (!refresh->is_string() || refresh->text().size()>8192))return false;
+  if(refresh && (!refresh->is_string() ||
+      (!refresh->text().empty() && !ValidLuatoolsToken(refresh->text()))))return false;
   LuatoolsSession value;
   value.access_token=access->text();
   if(refresh)value.refresh_token=refresh->text();
   const auto* expiry=session->Find("expires_in");
   if(expiry){auto n=expiry->AsUint64();if(n && *n<=86400)value.expires_in=int(*n);}
+  steam::ZeroizeSecret(output->access_token);
+  steam::ZeroizeSecret(output->refresh_token);
   *output=std::move(value);
   return true;
 }
@@ -49,10 +77,10 @@ inline bool RedeemLuatoolsCode(std::string_view code,const LuatoolsPost& post,
   std::string body=R"({"code":")"+std::string(code)+R"(","bot_code":")"+std::string(code)+R"("})";
   std::string response;
   const bool ok=post(kLuatoolsRedeemUrl,body,&response);
-  std::fill(body.begin(),body.end(),char(0));
-  if(!ok)return false;
+  steam::ZeroizeSecret(body);
+  if(!ok){steam::ZeroizeSecret(response);return false;}
   const bool parsed=ParseLuatoolsSession(response,output);
-  std::fill(response.begin(),response.end(),char(0));
+  steam::ZeroizeSecret(response);
   return parsed;
 }
 
@@ -62,8 +90,7 @@ inline constexpr std::string_view kLuatoolsRefreshUrl=
 // Preserve the previous refresh token only if the server omits a replacement.
 inline bool RefreshLuatoolsSession(const LuatoolsSession& prior,
                                    const LuatoolsPost& post, LuatoolsSession* result) {
-  if(!result || !post || prior.refresh_token.empty() ||
-     prior.refresh_token.size()>8192)return false;
+  if(!result || !post || !ValidLuatoolsToken(prior.refresh_token))return false;
   // Supabase refresh tokens are JSON strings; escape rather than interpolate raw input.
   std::string escaped;
   escaped.reserve(prior.refresh_token.size());
@@ -75,14 +102,16 @@ inline bool RefreshLuatoolsSession(const LuatoolsSession& prior,
   std::string body=R"({"refresh_token":")"+escaped+R"("})";
   std::string response;
   const bool ok=post(kLuatoolsRefreshUrl,body,&response);
-  std::fill(body.begin(),body.end(),char(0));
-  std::fill(escaped.begin(),escaped.end(),char(0));
-  if(!ok){std::fill(response.begin(),response.end(),char(0));return false;}
+  steam::ZeroizeSecret(body);
+  steam::ZeroizeSecret(escaped);
+  if(!ok){steam::ZeroizeSecret(response);return false;}
   LuatoolsSession renewed;
   const bool parsed=ParseLuatoolsSession(response,&renewed);
-  std::fill(response.begin(),response.end(),char(0));
+  steam::ZeroizeSecret(response);
   if(!parsed)return false;
   if(renewed.refresh_token.empty())renewed.refresh_token=prior.refresh_token;
+  steam::ZeroizeSecret(result->access_token);
+  steam::ZeroizeSecret(result->refresh_token);
   *result=std::move(renewed);
   return true;
 }
