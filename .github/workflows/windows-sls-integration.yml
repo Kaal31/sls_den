@@ -65,6 +65,56 @@ jobs:
           '| --- | --- |' | Add-Content $env:GITHUB_STEP_SUMMARY
           foreach ($r in $results) { "| $($r.Test) | $($r.Result) |" | Add-Content $env:GITHUB_STEP_SUMMARY }
           if ($sharedFailed -or @($results | Where-Object Result -ne PASS).Count -gt 0) { throw 'One or more fixture builds or tests failed' }
+      - name: Read-only Hubcap authentication smoke test
+        if: ${{ github.ref == 'refs/heads/windows-preview-test' }}
+        shell: pwsh
+        env:
+          HUBCAP_API: ${{ secrets.HUBCAP_API }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:HUBCAP_API)) {
+            Write-Host 'Hubcap authentication: SKIP (secret missing)'
+            exit 0
+          }
+          # No game or manifest requests. Only the provider's account-status endpoint.
+          # Never print response bodies, request URLs, account details or exception messages.
+          $handler = [System.Net.Http.HttpClientHandler]::new()
+          $handler.AllowAutoRedirect = $false
+          $client = [System.Net.Http.HttpClient]::new($handler)
+          $client.Timeout = [TimeSpan]::FromSeconds(15)
+          function Get-AccountStatus([string]$key) {
+            $uri = 'https://hubcapmanifest.com/api/v1/user/stats?api_key=' + [Uri]::EscapeDataString($key)
+            $response = $null
+            try {
+              $response = $client.GetAsync($uri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+              $code = [int]$response.StatusCode
+              if ($code -ne 200) { return @{ Code = $code; Schema = $false } }
+              $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+              if ($body.Length -gt 65536) { return @{ Code = $code; Schema = $false } }
+              try {
+                $parsed = ConvertFrom-Json -InputObject $body -ErrorAction Stop
+                $schema = $null -ne $parsed -and ($parsed.PSObject.Properties.Name -contains 'can_make_requests') -and ($parsed.can_make_requests -is [bool])
+                return @{ Code = $code; Schema = $schema }
+              } catch { return @{ Code = $code; Schema = $false } }
+            } catch { return @{ Code = 0; Schema = $false } }
+            finally { if ($null -ne $response) { $response.Dispose() } }
+          }
+          try {
+            $valid = Get-AccountStatus $env:HUBCAP_API
+            Write-Host ('Hubcap authenticated account status: HTTP ' + $valid.Code)
+            if ($valid.Code -ne 200 -or -not $valid.Schema) {
+              throw 'Hubcap live authentication or status schema not verified'
+            }
+            $invalid = Get-AccountStatus ('smm_' + ('0' * 96))
+            Write-Host ('Hubcap invalid credential status: HTTP ' + $invalid.Code)
+            if ($invalid.Code -notin @(401,403,404)) {
+              throw 'Hubcap invalid credential rejection not verified'
+            }
+            Write-Host 'PASS: Hubcap authenticated account status and invalid-credential rejection'
+          } finally {
+            $client.Dispose()
+            Remove-Item Env:HUBCAP_API -ErrorAction SilentlyContinue
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
