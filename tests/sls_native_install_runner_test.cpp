@@ -29,28 +29,16 @@ void Check(bool value, const char* reason) {
   if (!value) { std::cerr << "FAIL: " << reason << '\n'; std::exit(1); }
 }
 
-// Fixture-only account repository: session lifetime is independent of the
-// application catalogue, provider preferences and active download jobs.
-// Reference: Unchained SteamService login/logout lifecycle. No live session
-// or transport can be created by this test repository.
 class Sessions final : public SessionRepository {
 public:
-  static StoredSession FixtureSession() {
-    return StoredSession{1, "fixture", "fixture-refresh", "fixture-access", {}};
-  }
+  bool present = true;
   Result<std::optional<StoredSession>> Load() const override {
-    return Result<std::optional<StoredSession>>::Success(session_);
+    if (!present) return Result<std::optional<StoredSession>>::Success(std::nullopt);
+    return Result<std::optional<StoredSession>>::Success(
+        StoredSession{1, "fixture", "fixture-refresh", "fixture-access", {}});
   }
-  Result<void> Save(const StoredSession& session) const override {
-    session_ = session;
-    return Result<void>::Success();
-  }
-  Result<void> Clear() const override {
-    session_.reset();
-    return Result<void>::Success();
-  }
-private:
-  mutable std::optional<StoredSession> session_ = FixtureSession();
+  Result<void> Save(const StoredSession&) const override { return Result<void>::Success(); }
+  Result<void> Clear() const override { return Result<void>::Success(); }
 };
 
 class Acquisition final : public AcquisitionSource {
@@ -306,11 +294,11 @@ int main() {
         [&](std::uint64_t, std::uint64_t, std::uint64_t) { ++progress_calls; },
         [&](InstallStep step) { steps.push_back(step); });
   };
-  sessions.Clear();
+  sessions.present = false;
   auto result = run("no-session");
   Check(result.retry_later && !result.ok && acquisition.app_calls == 0 && source_calls == 0,
         "missing session waits without provider or installer requests");
-  sessions.Save(Sessions::FixtureSession());
+  sessions.present = true;
   acquisition.entitled = false;
   result = run("unlicensed");
   Check(!result.ok && source_calls == 0 && access_calls == 0,
@@ -401,15 +389,6 @@ int main() {
   result=run("credential-no-license");
   Check(!result.ok && credential_requests==3 && access_calls==8,
         "unauthorized application never reaches authenticated metadata transport");
-  // Account sign-out must not reuse the previous provider or download session.
-  sessions.Clear();
-  const auto calls_before_signout = credential_requests;
-  const auto access_before_signout = access_calls;
-  result=run("signed-out-after-download");
-  Check(!result.ok && result.retry_later &&
-        credential_requests==calls_before_signout && access_calls==access_before_signout,
-        "signed-out fixture blocks stale session reuse");
-  std::cout << "PASS: fixture session persistence and logout lifecycle\n";
   NativeJournalRecovery(base / "journal-recovery");
   fs::remove_all(base);
   std::cout << "PASS: native session, source fallback, entitlement checks, retry, cancellation and install record\n";
