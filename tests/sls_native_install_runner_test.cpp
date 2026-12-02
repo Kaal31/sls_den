@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <memory>
 #include <atomic>
+#include <cstdint>
+#include <string_view>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -66,7 +68,10 @@ public:
 };
 
 
-// Static encrypted chunks generated from our own harmless text fixtures,
+// Static encrypted chunks generated from our own harmless text fixtures.
+// Each decrypts to a stored ZIP containing exactly 14 bytes; the SHA-1
+// digests below identify those bytes. Expected concatenation is 28 bytes.
+// Encrypted using the native fixture format,
 // with a synthetic all-zero key. No real Steam data or provider keys.
 std::vector<std::uint8_t> HexBytes(std::string_view hex) {
   auto nibble=[](char c) { return c<='9' ? c-'0' : c-'a'+10; };
