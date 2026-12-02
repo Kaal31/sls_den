@@ -1,4 +1,5 @@
 #include "sls/luatools_auth.h"
+#include "sls/luatools_session_record.h"
 #include "sls/hubcap_account_status.h"
 #include <cassert>
 #include <string>
@@ -91,6 +92,28 @@ int main() {
     },&in_place));
   assert(in_place.access_token=="rotated-access" && in_place.refresh_token=="synthetic-refresh");
   assert(AssessLuatoolsSessionTiming(in_place,2000,2000)==Timing::Fresh);
+  // Protected record codec: no real credential storage or network is used.
+  LuatoolsSessionRecord original{{"fixture-access","fixture-refresh",100},1000};
+  std::string encoded;
+  assert(EncodeLuatoolsSessionRecord(original,&encoded));
+  LuatoolsSessionRecord restored;
+  assert(DecodeLuatoolsSessionRecord(encoded,&restored));
+  assert(restored.session.access_token=="fixture-access" && restored.session.refresh_token=="fixture-refresh");
+  assert(restored.received_at==1000 && restored.session.expires_in==100);
+  assert(AssessLuatoolsSessionTiming(restored.session,restored.received_at,1100)==Timing::Expired);
+  for(auto bad:{"LDS2\n1000\n100\na\nb","LDS1\n-\n-1\na\nb","LDS1\n1\n86401\na\nb",
+                "LDS1\n18446744073709551616\n100\na\nb","LDS1\n1\n10\na\nb\nc",
+                "LDS1\n1\n10\n\nb","LDS1\n1\n10\na"}){
+    assert(!DecodeLuatoolsSessionRecord(bad,&restored));
+    assert(restored.session.access_token=="fixture-access");
+  }
+  auto previous=encoded;
+  assert(!EncodeLuatoolsSessionRecord({{std::string(2560,'a'),"",1},1},&encoded));
+  assert(encoded==previous);
+  assert(EncodeLuatoolsSessionRecord({{"manual-fixture","",0},std::nullopt},&encoded));
+  assert(DecodeLuatoolsSessionRecord(encoded,&restored));
+  assert(restored.session.refresh_token.empty()&&!restored.received_at);
+  assert(AssessLuatoolsSessionTiming(restored.session,restored.received_at,1100)==Timing::UnknownExpiry);
   std::atomic<bool> cancel{false};
   int account_calls=0;
   long status=200;

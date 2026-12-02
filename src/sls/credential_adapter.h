@@ -1,6 +1,7 @@
 #pragma once
 // Windows host adapter. No Windows APIs are used by provider_registry.h or source_resolver.
 #include "sls/provider_registry.h"
+#include "sls/luatools_session_record.h"
 #include <string>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -58,52 +59,103 @@ inline bool StoreKey(const std::string& id,const std::string& value) {
     return CredWriteW(&credential,0)!=FALSE;
 }
 
-inline bool StoreLuatoolsSessionTokens(const std::string& access,const std::string& refresh) {
-    if(access.empty() || access.size()>8192 || refresh.size()>8192)return false;
-    auto store=[](const wchar_t* target,const std::string& token)->bool {
-        CREDENTIALW credential{};
-        credential.Type=CRED_TYPE_GENERIC;
-        credential.TargetName=const_cast<wchar_t*>(target);
-        credential.CredentialBlobSize=static_cast<DWORD>(token.size());
-        credential.CredentialBlob=reinterpret_cast<LPBYTE>(const_cast<char*>(token.data()));
-        credential.Persist=CRED_PERSIST_LOCAL_MACHINE;
-        return CredWriteW(&credential,0)!=FALSE;
-    };
-    constexpr wchar_t access_target[]=L"SLS Den/lua.tools/access";
-    constexpr wchar_t refresh_target[]=L"SLS Den/lua.tools/refresh";
-    if(!store(access_target,access))return false;
-    if(!refresh.empty() && !store(refresh_target,refresh)) {
-        CredDeleteW(access_target,CRED_TYPE_GENERIC,0);
-        return false;
+// A session is a single protected record; replacing it cannot leave mixed
+// access/refresh generations. Never delete the old record on a failed write.
+inline bool StoreLuatoolsSessionRecord(const LuatoolsSessionRecord& record) {
+    std::string encoded;
+    if(!EncodeLuatoolsSessionRecord(record,&encoded))return false;
+    CREDENTIALW credential{};
+    credential.Type=CRED_TYPE_GENERIC;
+    constexpr wchar_t target[]=L"SLS Den/lua.tools/session-v1";
+    credential.TargetName=const_cast<wchar_t*>(target);
+    credential.CredentialBlobSize=static_cast<DWORD>(encoded.size());
+    credential.CredentialBlob=reinterpret_cast<LPBYTE>(encoded.data());
+    credential.Persist=CRED_PERSIST_LOCAL_MACHINE;
+    const bool saved=CredWriteW(&credential,0)!=FALSE;
+    steam::ZeroizeSecret(encoded);
+    if(saved) {
+        CredDeleteW(L"SLS Den/lua.tools/access",CRED_TYPE_GENERIC,0);
+        CredDeleteW(L"SLS Den/lua.tools/refresh",CRED_TYPE_GENERIC,0);
     }
-    if(refresh.empty())CredDeleteW(refresh_target,CRED_TYPE_GENERIC,0);
-    return true;
+    return saved;
 }
-inline bool ReadLuatoolsSessionTokens(std::string* access,std::string* refresh) {
-    if(!access || !refresh)return false;
-    access->clear();refresh->clear();
-    auto read=[](const wchar_t* target,std::string* value)->bool {
-        PCREDENTIALW cred=nullptr;
-        if(!CredReadW(target,CRED_TYPE_GENERIC,0,&cred))return false;
-        const bool valid=cred && cred->CredentialBlob && cred->CredentialBlobSize>0 &&
-                         cred->CredentialBlobSize<=8192;
-        if(valid)value->assign(reinterpret_cast<const char*>(cred->CredentialBlob),
-                               cred->CredentialBlobSize);
+inline bool ReadLuatoolsSessionRecord(LuatoolsSessionRecord* output) {
+    if(!output)return false;
+    PCREDENTIALW cred=nullptr;
+    if(CredReadW(L"SLS Den/lua.tools/session-v1",CRED_TYPE_GENERIC,0,&cred)) {
+        bool valid=false;
+        if(cred && cred->CredentialBlob && cred->CredentialBlobSize>0 &&
+           cred->CredentialBlobSize<=kLuatoolsSessionRecordLimit) {
+            const auto* data=reinterpret_cast<const char*>(cred->CredentialBlob);
+            valid=DecodeLuatoolsSessionRecord(std::string_view(data,cred->CredentialBlobSize),output);
+        }
         if(cred)CredFree(cred);
+        // A corrupted current record is not a reason to reuse obsolete tokens.
+        return valid;
+    }
+    if(GetLastError()!=ERROR_NOT_FOUND)return false;
+    // Legacy split credentials have no trustworthy issue time. Keep them
+    // readable, and migrate only after the next successful protected write.
+    auto read=[](const wchar_t* target,std::string* value)->bool {
+        PCREDENTIALW old=nullptr;
+        if(!CredReadW(target,CRED_TYPE_GENERIC,0,&old))return false;
+        const bool valid=old && old->CredentialBlob && old->CredentialBlobSize>0 &&
+                         old->CredentialBlobSize<=8192;
+        if(valid)value->assign(reinterpret_cast<const char*>(old->CredentialBlob),
+                               old->CredentialBlobSize);
+        if(old)CredFree(old);
         return valid;
     };
-    if(!read(L"SLS Den/lua.tools/access",access))return false;
-    read(L"SLS Den/lua.tools/refresh",refresh);
+    LuatoolsSessionRecord record;
+    if(!read(L"SLS Den/lua.tools/access",&record.session.access_token))return false;
+    read(L"SLS Den/lua.tools/refresh",&record.session.refresh_token);
+    if(!ValidLuatoolsToken(record.session.access_token) ||
+       (!record.session.refresh_token.empty() && !ValidLuatoolsToken(record.session.refresh_token))) {
+        steam::ZeroizeSecret(record.session.access_token);
+        steam::ZeroizeSecret(record.session.refresh_token);
+        return false;
+    }
+    steam::ZeroizeSecret(output->session.access_token);
+    steam::ZeroizeSecret(output->session.refresh_token);
+    *output=std::move(record);
     return true;
 }
-inline void ClearLuatoolsSessionTokens() {
-    CredDeleteW(L"SLS Den/lua.tools/access",CRED_TYPE_GENERIC,0);
-    CredDeleteW(L"SLS Den/lua.tools/refresh",CRED_TYPE_GENERIC,0);
+inline bool StoreLuatoolsSessionTokens(const std::string& access,const std::string& refresh) {
+    LuatoolsSessionRecord record{{access,refresh,0},std::nullopt};
+    const bool saved=StoreLuatoolsSessionRecord(record);
+    steam::ZeroizeSecret(record.session.access_token);
+    steam::ZeroizeSecret(record.session.refresh_token);
+    return saved;
 }
+inline bool ReadLuatoolsSessionTokens(std::string* access,std::string* refresh) {
+    if(!access || !refresh || access==refresh)return false;
+    steam::ZeroizeSecret(*access);
+    steam::ZeroizeSecret(*refresh);
+    LuatoolsSessionRecord record;
+    if(!ReadLuatoolsSessionRecord(&record))return false;
+    *access=std::move(record.session.access_token);
+    *refresh=std::move(record.session.refresh_token);
+    return true;
+}
+inline bool ClearLuatoolsSessionRecord() {
+    auto erase=[](const wchar_t* target){
+        return CredDeleteW(target,CRED_TYPE_GENERIC,0)!=FALSE || GetLastError()==ERROR_NOT_FOUND;
+    };
+    // Remove legacy entries first, so a failed legacy deletion cannot make
+    // an obsolete credential reappear after the current record is removed.
+    const bool access=erase(L"SLS Den/lua.tools/access");
+    const bool refresh=erase(L"SLS Den/lua.tools/refresh");
+    return access && refresh && erase(L"SLS Den/lua.tools/session-v1");
+}
+inline void ClearLuatoolsSessionTokens() { (void)ClearLuatoolsSessionRecord(); }
+
 #else
 inline bool HasStoredKey(const std::string&) {return false;}
 inline bool ReadStoredKey(const std::string&,std::string* value) {if(value)value->clear();return false;}
 inline bool StoreKey(const std::string&,const std::string&) {return false;}
+inline bool StoreLuatoolsSessionRecord(const LuatoolsSessionRecord&) {return false;}
+inline bool ReadLuatoolsSessionRecord(LuatoolsSessionRecord*) {return false;}
+inline bool ClearLuatoolsSessionRecord() {return false;}
 inline bool StoreLuatoolsSessionTokens(const std::string&,const std::string&) {return false;}
 inline bool ReadLuatoolsSessionTokens(std::string* a,std::string* r) {if(a)a->clear();if(r)r->clear();return false;}
 inline void ClearLuatoolsSessionTokens() {}
