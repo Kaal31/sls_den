@@ -4,6 +4,8 @@
 #include "steam/backend/steam_install_runner.h"
 #include "steam_id.h"
 
+#include <algorithm>
+#include <memory>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -62,6 +64,141 @@ public:
     return result;
   }
 };
+
+
+// Static encrypted chunks generated from our own harmless text fixtures,
+// with a synthetic all-zero key. No real Steam data or provider keys.
+std::vector<std::uint8_t> HexBytes(std::string_view hex) {
+  auto nibble=[](char c) { return c<='9' ? c-'0' : c-'a'+10; };
+  std::vector<std::uint8_t> bytes;
+  for (std::size_t i=0;i+1<hex.size();i+=2)
+    bytes.push_back(static_cast<std::uint8_t>((nibble(hex[i])<<4)|nibble(hex[i+1])));
+  return bytes;
+}
+void NativeJournalRecovery(const fs::path& root) {
+  const std::string first_sha="90924d12e30584a2ef9818d80c5b569ca586cf30";
+  const std::string second_sha="15f827741f4e1d6e33deeb165bb531cf7ad205fb";
+  const auto first_bytes=HexBytes(
+      "b65d30030c88b44c975a343f93fb3c095c8c22c8d2deb6beb9910820ae51c6bb"
+      "eb993494d486840a2e7fb37c6710b1ede7bef1f8947c93e31cd0643074dec38b0"
+      "cac67c858716ff2c4f41f6c278c14b6afe6197df8bfe4966340e56b20c41124b"
+      "5370ce6abfa8596af2c910175ea5b2062f19ef0732cf7e2b8e230f41c086e091"
+      "e2c5c160fa1ec0c929c71734b73ca79");
+  const auto second_bytes=HexBytes(
+      "b65d30030c88b44c975a343f93fb3c09b86fcbd099bc6c835a1551788eb6b712b"
+      "d75e00d32b7746b5af4612fccfc48200b6d20f8de91549bd5411c94d1dac5af3e"
+      "92ac63e64c6e0f071c023e78fceb6d2b8d0f82c81cbecceaa4427468b91bec1c"
+      "3925c48340eede66d6292ad87351a57641f6dc4783bf0b7d60a94402cbc354747"
+      "0614c1a9bd45f9b4ede0c348755a5");
+  auto chunk=[](std::string_view sha,std::uint64_t offset,std::size_t bytes) {
+    ManifestChunk c;
+    const auto digest=HexBytes(sha);
+    std::copy(digest.begin(),digest.end(),c.sha.begin());
+    c.offset=offset; c.original_size=14; c.compressed_size=static_cast<std::uint32_t>(bytes);
+    return c;
+  };
+  ManifestFile file;
+  file.path="fixture.txt";file.size=28;
+  file.chunks={chunk(first_sha,0,first_bytes.size()),chunk(second_sha,14,second_bytes.size())};
+  Sessions sessions;
+  Acquisition acquisition;
+  std::atomic<bool> cancel{false};
+  std::atomic<unsigned> first_requests{0},second_requests{0};
+  unsigned provider_requests=0,access_requests=0;
+  bool provider_outage=false;
+  auto make_runner=[&] {
+    InstallerHooks hooks;
+    hooks.access=[&](const StoredSession&,std::uint32_t,const std::vector<DepotRequest>& requests,
+                     const std::atomic<bool>&) {
+      ++access_requests;
+      Check(requests.size()==2 && requests[0].depot_id==420 && requests[0].manifest_gid==2222 &&
+            requests[1].depot_id==410 && requests[1].manifest_gid==1111,
+            "resume uses the native authorized depot plan");
+      DepotAccessResult result;result.error=CmError::kNone;
+      for(const auto& r:requests)result.grants.push_back({r.depot_id,r.manifest_gid,{},0});
+      return result;
+    };
+    hooks.servers=[](std::uint32_t,const std::atomic<bool>&,std::vector<ContentServer>* out) {
+      *out={{"fixture.invalid","fixture.invalid",1}};return CdnError::kNone;
+    };
+    hooks.manifest=[&](const ContentServer&,const DepotGrant& grant,const std::atomic<bool>&,
+                       DepotManifest* out) {
+      out->depot_id=grant.depot_id;out->gid=grant.manifest_gid;
+      if(grant.depot_id==420)out->files={file};
+      return InstallError::kNone;
+    };
+    hooks.chunk=[&](const ContentServer&,std::uint32_t depot,const std::string& sha,std::size_t,
+                    const std::atomic<bool>& stop,std::vector<std::uint8_t>* out) {
+      if(stop.load())return CdnError::kCanceled;
+      Check(depot==420,"fixture fetch uses authorized depot");
+      if(sha==first_sha){++first_requests;*out=first_bytes;return CdnError::kNone;}
+      if(sha==second_sha){++second_requests;*out=second_bytes;return CdnError::kNone;}
+      return CdnError::kNetwork;
+    };
+    hooks.free_bytes=[](const std::string&){return 1ull<<40;};
+    auto runner=std::make_unique<SteamInstallRunner>(sessions,acquisition,std::move(hooks),
+        [&](const std::string&,std::string* data,std::string*) {
+          ++provider_requests;
+          if(provider_outage)return false;
+          *data="addappid(410)\nsetManifestid(410, \"1111\")\n"
+                "addappid(420)\nsetManifestid(420, \"2222\")\n";
+          return true;
+        });
+    runner->SetManifestSources([] {
+      return std::vector<sls::Source>{{"fixture","Fixture","https://fixture.invalid/{appid}.lua",true}};
+    });
+    runner->SetTuning([]{return DownloadTuning{1,256};});
+    return runner;
+  };
+  // Interrupt only after native write+flush of the first journaled chunk.
+  {
+    auto runner=make_runner();
+    const auto result=runner->Install(SteamId(400),root.generic_string(),cancel,
+        [&](std::uint64_t done,std::uint64_t,std::uint64_t){if(done>0)cancel.store(true);},{});
+    Check(result.canceled && !result.ok,"first run interrupted after progress");
+  }
+  const auto journal=root/DepotInstaller::kJournalDir/"journal";
+  const auto record=root/DepotInstaller::kInstallRecord;
+  Check(fs::is_regular_file(journal) && !fs::exists(record),
+        "interrupted run retains native journal without completion record");
+  {
+    std::ifstream in(journal,std::ios::binary);
+    const std::string contents{std::istreambuf_iterator<char>(in),{}};
+    Check(contents.find("#v2 420:2222,410:1111")!=std::string::npos &&
+          contents.find("420\t0\tfixture.txt")!=std::string::npos &&
+          contents.find("420\t14\tfixture.txt")==std::string::npos,
+          "journal contains only the verified first chunk and native manifest identity");
+  }
+  // A fresh runner must reauthorize, not trust the saved journal as a license.
+  cancel.store(false);
+  acquisition.entitled=false;
+  {
+    auto runner=make_runner();
+    const auto denied=runner->Install(SteamId(400),root.generic_string(),cancel,{},{});
+    Check(!denied.ok && provider_requests==1 && access_requests==1 &&
+          fs::is_regular_file(journal) && !fs::exists(record),
+          "restart with lost entitlement stops before metadata and native content requests");
+  }
+  // The metadata provider is now unavailable. A new runner must reuse the
+  // native journal and fetch only the outstanding authorized chunk.
+  acquisition.entitled=true;
+  provider_outage=true;
+  first_requests.store(0);second_requests.store(0);
+  {
+    auto runner=make_runner();
+    const auto result=runner->Install(SteamId(400),root.generic_string(),cancel,{},{});
+    Check(result.ok && provider_requests==2 && access_requests==2,
+          "fresh runner resumes despite metadata outage");
+  }
+  Check(first_requests.load()==0 && second_requests.load()==1,
+        "completed chunk not downloaded again");
+  Check(fs::is_regular_file(record) && !fs::exists(journal),
+        "native completion record replaces recovery journal");
+  std::ifstream in(root/"fixture.txt",std::ios::binary);
+  const std::string contents{std::istreambuf_iterator<char>(in),{}};
+  Check(contents=="fixture-first-fixture-second","resumed file matches original fixture bytes");
+  std::cout<<"PASS: native journal recovery with fresh runner and unavailable metadata\n";
+}
 
 int main() {
   const auto base = fs::temp_directory_path() / ("sls-native-runner-" +
@@ -230,6 +367,7 @@ int main() {
   result=run("credential-no-license");
   Check(!result.ok && credential_requests==3 && access_calls==8,
         "unauthorized application never reaches authenticated metadata transport");
+  NativeJournalRecovery(base / "journal-recovery");
   fs::remove_all(base);
   std::cout << "PASS: native session, source fallback, entitlement checks, retry, cancellation and install record\n";
 }
