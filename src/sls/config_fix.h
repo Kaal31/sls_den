@@ -16,8 +16,10 @@ FixResult InspectConfigFix(const std::filesystem::path& game_root,
 FixResult RestoreConfigFix(const std::filesystem::path& game_root,
                            const std::filesystem::path& relative);
 
-// Test-only persistence faults. Production callers must leave this unset.
-// Each armed fault is consumed by the next Apply or Restore that reaches it.
+// Test-only persistence fault injection. The fault is an argument of a single
+// call (no process-wide state), so it cannot leak into production calls or
+// race with concurrent callers. ApplyConfigFix/RestoreConfigFix above never
+// inject faults. The armed fault is consumed the first time that call reaches it.
 namespace testing {
 enum class ConfigFixFault {
   None,
@@ -29,6 +31,11 @@ enum class ConfigFixFault {
   AllReplaceRenames,
   RestoreBackupRename
 };
-void SetPersistenceFault(ConfigFixFault fault);
+FixResult ApplyConfigFixWithFault(const std::filesystem::path& game_root,
+                                  const std::filesystem::path& relative,
+                                  std::string_view replacement,ConfigFixFault fault);
+FixResult RestoreConfigFixWithFault(const std::filesystem::path& game_root,
+                                    const std::filesystem::path& relative,
+                                    ConfigFixFault fault);
 }
 }

@@ -7,6 +7,9 @@
 #include <string>
 #include <cstdlib>
 #include <stdexcept>
+#include <atomic>
+#include <thread>
+#include <vector>
 namespace fs=std::filesystem;
 using playden::sls::ApplyConfigFix;
 using playden::sls::RestoreConfigFix;
@@ -17,6 +20,35 @@ static void check(bool ok,const char* message){
 static std::string read(const fs::path& p){
   std::ifstream f(p,std::ios::binary);
   return std::string(std::istreambuf_iterator<char>(f),std::istreambuf_iterator<char>());
+}
+// Symlink creation needs a privilege on Windows (Developer Mode or admin) that
+// unprivileged CI runners often lack. Where creation fails on Windows the
+// dependent assertions are skipped AND reported (SKIP lines plus the final
+// summary); they are never silently counted as passed. On other platforms, or
+// when SLS_REQUIRE_SYMLINKS=1, a creation failure is a hard test failure.
+static int g_skipped_fixtures=0;
+static bool symlinks_required(){
+#if defined(SLS_TEST_SIMULATE_NO_SYMLINKS)
+  return false;  // exercise the skip-and-report path on any platform
+#elif defined(_WIN32)
+  const char* v=std::getenv("SLS_REQUIRE_SYMLINKS");
+  return v&&*v&&std::string(v)!="0";
+#else
+  return true;
+#endif
+}
+static bool make_symlink(const fs::path& target,const fs::path& link,bool directory,const char* what){
+  std::error_code e;
+#ifdef SLS_TEST_SIMULATE_NO_SYMLINKS
+  e=std::make_error_code(std::errc::operation_not_permitted);
+#else
+  if(directory)fs::create_directory_symlink(target,link,e);else fs::create_symlink(target,link,e);
+#endif
+  if(!e)return true;
+  if(symlinks_required()){std::cerr<<"FAIL: "<<what<<" fixture created ("<<e.message()<<")\n";std::exit(1);}
+  std::cout<<"SKIP: "<<what<<" fixture unavailable ("<<e.message()<<"); dependent assertions not run\n";
+  ++g_skipped_fixtures;
+  return false;
 }
 int main(){
  const auto root=fs::temp_directory_path()/"lua-den-config-fix-test";
@@ -162,37 +194,37 @@ int main(){
  check(ApplyConfigFix(root/"no-such-root","a.ini","x")==FixResult::UnsafePath,"missing root is unsafe to apply");
  check(RestoreConfigFix(root/"no-such-root","a.ini")==FixResult::UnsafePath,"missing root is unsafe to restore");
  const auto link=regress/"link.ini";
- fs::create_symlink(main,link,ec);
- check(!ec,"symlink fixture created");
+ if(make_symlink(main,link,false,"file symlink")) {
  check(ApplyConfigFix(root,"drive_c/regress/link.ini","owned=1\n")==FixResult::UnsafePath,
        "reject a symlink target");
  check(read(main)==original,"symlink apply does not follow or mutate the real file");
  check(no_sidecars(link),"symlink apply leaves no sidecars");
  fs::remove(link,ec);
+ }
  const auto outside=fs::temp_directory_path()/"lua-den-config-fix-outside";
  fs::remove_all(outside,ec);
  fs::create_directories(outside,ec);
  {std::ofstream o(outside/"secret.ini",std::ios::binary);o<<"secret=1\n";}
- fs::create_directory_symlink(outside,regress/"escaped",ec);
- check(!ec,"directory symlink fixture created");
+ if(make_symlink(outside,regress/"escaped",true,"directory symlink")) {
  check(ApplyConfigFix(root,"drive_c/regress/escaped/secret.ini","pwned=1\n")==FixResult::UnsafePath,
        "reject a path that escapes through a directory symlink");
  check(read(outside/"secret.ini")=="secret=1\n","escaped file is unchanged");
  check(no_sidecars(outside/"secret.ini"),"escaped file has no sidecars");
- fs::create_symlink(sibling,fs::path(main.string()+".lua-den-original"),ec);
- check(!ec,"symlink backup sidecar created");
+ }
+ if(make_symlink(sibling,fs::path(main.string()+".lua-den-original"),false,"symlink backup sidecar")) {
  check(ApplyConfigFix(root,"drive_c/regress/graphics.ini","x")==FixResult::UnsafePath,
        "reject a symlink backup sidecar");
  check(read(main)==original,"symlink sidecar does not change the config");
  check(read(sibling)=="volume=99\n","symlink sidecar target is not overwritten");
  fs::remove(fs::path(main.string()+".lua-den-original"),ec);
+ }
  using playden::sls::testing::ConfigFixFault;
- using playden::sls::testing::SetPersistenceFault;
+ using playden::sls::testing::ApplyConfigFixWithFault;
+ using playden::sls::testing::RestoreConfigFixWithFault;
  const auto persist=regress/"persist.ini";
  {std::ofstream o(persist,std::ios::binary);o<<"keep=1\n";}
  const auto persist_original=read(persist);
- SetPersistenceFault(ConfigFixFault::AfterOriginalBackup);
- check(ApplyConfigFix(root,"drive_c/regress/persist.ini","new=1\n")==FixResult::IoError,
+ check(ApplyConfigFixWithFault(root,"drive_c/regress/persist.ini","new=1\n",ConfigFixFault::AfterOriginalBackup)==FixResult::IoError,
        "injected failure after backup");
  check(read(persist)==persist_original,"original preserved after backup-stage failure");
  check(no_sidecars(persist),"backup-stage failure rolls back sidecars");
@@ -202,8 +234,7 @@ int main(){
  check(RestoreConfigFix(root,"drive_c/regress/persist.ini")==FixResult::Restored,
        "retry after backup failure can be undone");
  check(read(persist)==persist_original,"retry after backup failure restores original bytes");
- SetPersistenceFault(ConfigFixFault::AfterCreatedMarker);
- check(ApplyConfigFix(root,"drive_c/regress/created-fail.ini","x=1\n")==FixResult::IoError,
+ check(ApplyConfigFixWithFault(root,"drive_c/regress/created-fail.ini","x=1\n",ConfigFixFault::AfterCreatedMarker)==FixResult::IoError,
        "injected failure after the created-file marker");
  check(!fs::exists(regress/"created-fail.ini"),"failed create leaves no new file");
  check(no_sidecars(regress/"created-fail.ini"),"created-marker failure rolls back sidecars");
@@ -211,18 +242,15 @@ int main(){
        "create can be retried after a rolled-back failure");
  check(RestoreConfigFix(root,"drive_c/regress/created-fail.ini")==FixResult::Restored,
        "retried create can be undone");
- SetPersistenceFault(ConfigFixFault::AfterAppliedSnapshot);
- check(ApplyConfigFix(root,"drive_c/regress/persist.ini","new=1\n")==FixResult::IoError,
+ check(ApplyConfigFixWithFault(root,"drive_c/regress/persist.ini","new=1\n",ConfigFixFault::AfterAppliedSnapshot)==FixResult::IoError,
        "injected failure after the applied snapshot");
  check(read(persist)==persist_original,"original preserved after snapshot failure");
  check(no_sidecars(persist),"snapshot failure rolls back sidecars");
- SetPersistenceFault(ConfigFixFault::AfterTempWrite);
- check(ApplyConfigFix(root,"drive_c/regress/persist.ini","new=1\n")==FixResult::IoError,
+ check(ApplyConfigFixWithFault(root,"drive_c/regress/persist.ini","new=1\n",ConfigFixFault::AfterTempWrite)==FixResult::IoError,
        "injected failure after writing the temp replacement");
  check(read(persist)==persist_original,"original preserved after temp-write failure");
  check(no_sidecars(persist),"temp-write failure rolls back sidecars");
- SetPersistenceFault(ConfigFixFault::FirstReplaceRename);
- check(ApplyConfigFix(root,"drive_c/regress/persist.ini","new=1\n")==FixResult::Applied,
+ check(ApplyConfigFixWithFault(root,"drive_c/regress/persist.ini","new=1\n",ConfigFixFault::FirstReplaceRename)==FixResult::Applied,
        "forced first-rename failure still applies via staging fallback");
  check(read(persist)=="new=1\n","fallback replacement wrote the new bytes");
  check(!fs::exists(fs::path(persist.string()+".lua-den-replace-staging")),
@@ -231,15 +259,13 @@ int main(){
  check(RestoreConfigFix(root,"drive_c/regress/persist.ini")==FixResult::Restored,
        "fallback apply can be undone");
  check(read(persist)==persist_original,"fallback apply restores original bytes");
- SetPersistenceFault(ConfigFixFault::AllReplaceRenames);
- check(ApplyConfigFix(root,"drive_c/regress/persist.ini","new=1\n")==FixResult::IoError,
+ check(ApplyConfigFixWithFault(root,"drive_c/regress/persist.ini","new=1\n",ConfigFixFault::AllReplaceRenames)==FixResult::IoError,
        "both replacement renames fail");
  check(read(persist)==persist_original,"original recovered after failed replacement");
  check(no_sidecars(persist),"failed replacement rolls back sidecars");
  check(ApplyConfigFix(root,"drive_c/regress/persist.ini","new=1\n")==FixResult::Applied,
        "apply can be retried after a failed replacement");
- SetPersistenceFault(ConfigFixFault::RestoreBackupRename);
- check(RestoreConfigFix(root,"drive_c/regress/persist.ini")==FixResult::IoError,
+ check(RestoreConfigFixWithFault(root,"drive_c/regress/persist.ini",ConfigFixFault::RestoreBackupRename)==FixResult::IoError,
        "restore reports failure when installing the backup fails");
  check(read(persist)=="new=1\n","applied file recovered when backup install fails");
  check(fs::exists(fs::path(persist.string()+".lua-den-original")),
@@ -247,6 +273,34 @@ int main(){
  check(RestoreConfigFix(root,"drive_c/regress/persist.ini")==FixResult::Restored,
        "restore can be retried after a failed backup install");
  check(read(persist)==persist_original,"retried restore returns the original bytes");
+ // Fault injection is per call: concurrent faulted and ordinary calls on
+ // different files must never see each other's faults (race-free by design;
+ // also run under ThreadSanitizer on Linux).
+ {
+  const int kThreads=8;
+  std::atomic<int> thread_failures{0};
+  std::vector<std::thread> pool;
+  for(int i=0;i<kThreads;++i) {
+   pool.emplace_back([&,i]{
+    const std::string rel="drive_c/regress/concurrent-"+std::to_string(i)+".ini";
+    const auto file=root/rel;
+    const std::string before="keep="+std::to_string(i)+"\n";
+    {std::ofstream o(file,std::ios::binary);o<<before;}
+    for(int round=0;round<25;++round) {
+     const auto fault=(i%2==0)?ConfigFixFault::AfterTempWrite:ConfigFixFault::AllReplaceRenames;
+     if(ApplyConfigFixWithFault(root,rel,"new\n",fault)!=FixResult::IoError)++thread_failures;
+     if(read(file)!=before)++thread_failures;
+     if(ApplyConfigFix(root,rel,"new\n")!=FixResult::Applied)++thread_failures;
+     if(RestoreConfigFixWithFault(root,rel,ConfigFixFault::RestoreBackupRename)!=FixResult::IoError)++thread_failures;
+     if(read(file)!="new\n")++thread_failures;
+     if(RestoreConfigFix(root,rel)!=FixResult::Restored)++thread_failures;
+     if(read(file)!=before)++thread_failures;
+    }
+   });
+  }
+  for(auto& t:pool)t.join();
+  check(thread_failures==0,"concurrent per-call fault injection is isolated between threads");
+ }
  const auto ro=regress/"readonly";
  fs::create_directories(ro,ec);
  const auto rofile=ro/"settings.ini";
@@ -254,11 +308,22 @@ int main(){
  fs::permissions(ro,fs::perms::owner_read|fs::perms::owner_exec|
                  fs::perms::group_read|fs::perms::group_exec|
                  fs::perms::others_read|fs::perms::others_exec);
+ // Permission bits do not block writes on Windows or for a privileged Linux
+ // user. Probe the restriction first; skip and report if it is not enforced.
+ bool ro_enforced=true;
+ {std::ofstream probe(ro/"probe.tmp",std::ios::binary);
+  if(probe){ro_enforced=false;probe.close();fs::remove(ro/"probe.tmp",ec);}}
+ if(ro_enforced) {
  const auto ro_result=ApplyConfigFix(root,"drive_c/regress/readonly/settings.ini","lock=2\n");
  fs::permissions(ro,fs::perms::owner_all);
  check(ro_result==FixResult::IoError,"unwritable directory surfaces as a persistence failure");
  check(read(rofile)=="lock=1\n","read-only directory leaves the original intact");
  check(no_sidecars(rofile),"read-only directory leaves no sidecars");
+ } else {
+ fs::permissions(ro,fs::perms::owner_all);
+ std::cout<<"SKIP: read-only directory fixture not enforced on this platform/user; unwritable-directory assertions not run\n";
+ ++g_skipped_fixtures;
+ }
  playden::sls::CuratedConfigFix vetted{12345,"local-config","Trusted local test fix","drive_c/game/curated.ini","enabled=1\n","1.0"};
  playden::sls::VerifiedGameRoot authorized{12345,root,"1.0",true,true,true};
  check(playden::sls::CheckGameFixAvailability(authorized,{vetted})==playden::sls::GameFixAvailability::Available,"curated fix is available");
@@ -384,5 +449,6 @@ int main(){
  check(playden::sls::CheckGameFixAvailability(mismatch,{vetted})==playden::sls::GameFixAvailability::VersionMismatch,"version mismatch surfaced");
  fs::remove_all(root,ec);
  fs::remove_all(fs::temp_directory_path()/"lua-den-config-fix-outside",ec);
- std::cout<<"PASS: reversible config fixes and path safety\n";
+ if(g_skipped_fixtures)std::cout<<"PASS (with "<<g_skipped_fixtures<<" skipped fixture group(s), see SKIP lines): reversible config fixes and path safety\n";
+ else std::cout<<"PASS: reversible config fixes and path safety\n";
 }

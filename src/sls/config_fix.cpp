@@ -7,12 +7,20 @@ namespace playden::sls {
 namespace {
 namespace fs=std::filesystem;
 constexpr std::uintmax_t kMaxBytes=1024*1024;
-testing::ConfigFixFault g_fault=testing::ConfigFixFault::None;
-bool TakeFault(testing::ConfigFixFault fault) {
-  if(g_fault!=fault)return false;
-  g_fault=testing::ConfigFixFault::None;
-  return true;
-}
+// Per-call fault plan. It lives on the caller's stack, so there is no shared
+// mutable state: concurrent calls (and production calls, which always pass
+// ConfigFixFault::None) can never observe or consume each other's faults.
+class FaultPlan {
+ public:
+  explicit FaultPlan(testing::ConfigFixFault armed):armed_(armed) {}
+  bool Take(testing::ConfigFixFault fault) {
+    if(armed_!=fault)return false;
+    armed_=testing::ConfigFixFault::None;
+    return true;
+  }
+ private:
+  testing::ConfigFixFault armed_;
+};
 bool SafePath(const fs::path& root,const fs::path& relative,fs::path* target) {
   if(root.empty()||relative.empty()||relative.is_absolute()||relative.has_root_name())return false;
   for(const auto& piece:relative)if(piece==".."||piece=="."||piece.empty())return false;
@@ -56,10 +64,9 @@ void RollbackApply(const Sidecars& sc,bool remove_backup,bool remove_created,
   if(remove_backup)RemoveQuietly(sc.backup);
 }
 }
-void testing::SetPersistenceFault(testing::ConfigFixFault fault) {
-  g_fault=fault;
-}
-FixResult ApplyConfigFix(const fs::path& root,const fs::path& relative,std::string_view text){
+static FixResult ApplyImpl(const fs::path& root,const fs::path& relative,std::string_view text,
+                    testing::ConfigFixFault injected){
+  FaultPlan faults(injected);
   if(text.size()>kMaxBytes)return FixResult::TooLarge;
   fs::path target;
   if(!SafePath(root,relative,&target))return FixResult::UnsafePath;
@@ -103,15 +110,24 @@ FixResult ApplyConfigFix(const fs::path& root,const fs::path& relative,std::stri
     fs::copy_file(target,sc.backup,fs::copy_options::none,ec);
     if(ec)return FixResult::IoError;
     made_backup=true;
-    if(TakeFault(testing::ConfigFixFault::AfterOriginalBackup))return fail();
+    if(faults.Take(testing::ConfigFixFault::AfterOriginalBackup))return fail();
   } else {
     fs::create_directories(target.parent_path(),ec);
     if(ec)return FixResult::IoError;
     if(!SafePath(root,relative,&target))return FixResult::UnsafePath;
-    std::ofstream marker(sc.created,std::ios::binary);
-    if(!marker)return FixResult::IoError;
+    {
+      // Close the marker before any rollback can remove it: Windows refuses to
+      // delete a file that is still open.
+      std::ofstream marker(sc.created,std::ios::binary);
+      if(!marker)return FixResult::IoError;
+      marker.close();
+      if(marker.fail()) {
+        RemoveQuietly(sc.created);
+        return FixResult::IoError;
+      }
+    }
     made_created=true;
-    if(TakeFault(testing::ConfigFixFault::AfterCreatedMarker))return fail();
+    if(faults.Take(testing::ConfigFixFault::AfterCreatedMarker))return fail();
   }
   // Snapshot exactly what was applied, so Unfix refuses to overwrite changes.
   // Refuse stale/foreign sidecars rather than truncating them.
@@ -125,16 +141,16 @@ FixResult ApplyConfigFix(const fs::path& root,const fs::path& relative,std::stri
    snapshot.write(text.data(),static_cast<std::streamsize>(text.size()));
    snapshot.flush();if(!snapshot)return fail();}
   made_applied=true;
-  if(TakeFault(testing::ConfigFixFault::AfterAppliedSnapshot))return fail();
+  if(faults.Take(testing::ConfigFixFault::AfterAppliedSnapshot))return fail();
   {std::ofstream out(sc.temp,std::ios::binary|std::ios::trunc);
    if(!out)return fail();
    out.write(text.data(),static_cast<std::streamsize>(text.size()));
    out.flush();if(!out)return fail();}
   made_temp=true;
-  if(TakeFault(testing::ConfigFixFault::AfterTempWrite))return fail();
+  if(faults.Take(testing::ConfigFixFault::AfterTempWrite))return fail();
   // Existing file remains protected in the backup until restore.
-  const bool fail_all=TakeFault(testing::ConfigFixFault::AllReplaceRenames);
-  const bool fail_first=fail_all||TakeFault(testing::ConfigFixFault::FirstReplaceRename);
+  const bool fail_all=faults.Take(testing::ConfigFixFault::AllReplaceRenames);
+  const bool fail_first=fail_all||faults.Take(testing::ConfigFixFault::FirstReplaceRename);
   if(!fail_first) {
     fs::rename(sc.temp,target,ec);
   }
@@ -194,7 +210,9 @@ FixResult InspectConfigFix(const fs::path& root,const fs::path& relative) {
                     std::istreambuf_iterator<char>(expected),std::istreambuf_iterator<char>())
          ? FixResult::Applied : FixResult::Conflict;
 }
-FixResult RestoreConfigFix(const fs::path& root,const fs::path& relative){
+static FixResult RestoreImpl(const fs::path& root,const fs::path& relative,
+                      testing::ConfigFixFault injected){
+  FaultPlan faults(injected);
   fs::path target;
   if(!SafePath(root,relative,&target))return FixResult::UnsafePath;
   const auto sc=MakeSidecars(target);
@@ -240,7 +258,7 @@ FixResult RestoreConfigFix(const fs::path& root,const fs::path& relative){
       if(ec)return FixResult::IoError;
       fs::rename(target,sc.restore_staging,ec);
       if(ec)return FixResult::IoError;
-      const bool fail_restore=TakeFault(testing::ConfigFixFault::RestoreBackupRename);
+      const bool fail_restore=faults.Take(testing::ConfigFixFault::RestoreBackupRename);
       if(!fail_restore)fs::rename(sc.backup,target,ec);
       if(fail_restore || ec) {
         std::error_code recovery;
@@ -270,5 +288,19 @@ FixResult RestoreConfigFix(const fs::path& root,const fs::path& relative){
     return ec?FixResult::IoError:FixResult::Restored;
   }
   return FixResult::NotApplied;
+}
+FixResult ApplyConfigFix(const fs::path& root,const fs::path& relative,std::string_view text){
+  return ApplyImpl(root,relative,text,testing::ConfigFixFault::None);
+}
+FixResult RestoreConfigFix(const fs::path& root,const fs::path& relative){
+  return RestoreImpl(root,relative,testing::ConfigFixFault::None);
+}
+FixResult testing::ApplyConfigFixWithFault(const fs::path& root,const fs::path& relative,
+                                           std::string_view text,ConfigFixFault fault){
+  return ApplyImpl(root,relative,text,fault);
+}
+FixResult testing::RestoreConfigFixWithFault(const fs::path& root,const fs::path& relative,
+                                             ConfigFixFault fault){
+  return RestoreImpl(root,relative,fault);
 }
 }
