@@ -105,6 +105,38 @@ jobs:
             if (Test-Path $startup) { Copy-Item $startup (Join-Path $logs 'sls_playden_handoff_test.startup.log'); Get-Content $startup -Tail 60 }
           }
           Write-Host 'PASS: sls_playden_handoff_test'
+      - name: Build and test sls_native_install_runner_test
+        id: sls_native_install_runner_test
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logs = Join-Path $env:GITHUB_WORKSPACE 'windows-playden/cli-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $env:PATH = "C:\vcpkg\installed\x64-windows\bin;" + $env:PATH
+          cmake --build build/windows-offline --target sls_native_install_runner_test --parallel 3 2>&1 | Tee-Object (Join-Path $logs 'sls_native_install_runner_test.compile.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Compilation failed: sls_native_install_runner_test' }
+          $exe = (Resolve-Path 'build/windows-offline/sls_native_install_runner_test.exe').Path
+          $out = Join-Path $logs 'sls_native_install_runner_test.stdout.log'
+          $err = Join-Path $logs 'sls_native_install_runner_test.stderr.log'
+          $startup = Join-Path (Split-Path $exe -Parent) 'sls-den-startup.log'
+          if (Test-Path $startup) { Remove-Item $startup -Force }
+          $params = @{ FilePath = $exe; PassThru = $true; NoNewWindow = $true; RedirectStandardOutput = $out; RedirectStandardError = $err }
+          $p = Start-Process @params
+          try {
+            if (-not $p.WaitForExit(120000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw 'TIMEOUT: sls_native_install_runner_test'
+            }
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { throw "FAILED: sls_native_install_runner_test, exit $($p.ExitCode)" }
+          } finally {
+            if (Test-Path $out) { Get-Content $out }
+            if (Test-Path $err) { Get-Content $err }
+            if (Test-Path $startup) { Copy-Item $startup (Join-Path $logs 'sls_native_install_runner_test.startup.log'); Get-Content $startup -Tail 60 }
+          }
+          Write-Host 'PASS: sls_native_install_runner_test'
       - name: Build and test sls_install_job_queue_test
         id: sls_install_job_queue_test
         continue-on-error: true
@@ -555,6 +587,7 @@ jobs:
         if: always()
         shell: pwsh
         env:
+          RESULT_SLS_NATIVE_INSTALL_RUNNER_TEST: ${{ steps.sls_native_install_runner_test.outcome }}
           RESULT_SLS_PLAYDEN_HANDOFF_TEST: ${{ steps.sls_playden_handoff_test.outcome }}
           RESULT_SLS_INSTALL_JOB_QUEUE_TEST: ${{ steps.sls_install_job_queue_test.outcome }}
           RESULT_SLS_ZIP_INFLATE_TEST: ${{ steps.sls_zip_inflate_test.outcome }}
@@ -576,6 +609,7 @@ jobs:
           $logs = Join-Path $env:GITHUB_WORKSPACE 'windows-playden/cli-logs'
           New-Item -ItemType Directory -Force $logs | Out-Null
           $results = @(
+            [pscustomobject]@{ Test = 'sls_native_install_runner_test'; Result = $env:RESULT_SLS_NATIVE_INSTALL_RUNNER_TEST }
             [pscustomobject]@{ Test = 'sls_playden_handoff_test'; Result = $env:RESULT_SLS_PLAYDEN_HANDOFF_TEST }
             [pscustomobject]@{ Test = 'sls_install_job_queue_test'; Result = $env:RESULT_SLS_INSTALL_JOB_QUEUE_TEST }
             [pscustomobject]@{ Test = 'sls_zip_inflate_test'; Result = $env:RESULT_SLS_ZIP_INFLATE_TEST }

@@ -337,3 +337,12 @@ function(playden_register_steam_backend_tests)
             "${CMAKE_SOURCE_DIR}/fixtures/steam/library")
     endif()
 endfunction()
+
+# Phase 1 native runner fixture: available in the offline Windows CI build as well.
+if(NOT PLAYDEN_PLATFORM_PS5 AND (BUILD_TESTING OR WIN32))
+    add_executable(sls_native_install_runner_test "${CMAKE_SOURCE_DIR}/tests/sls_native_install_runner_test.cpp")
+    target_link_libraries(sls_native_install_runner_test PRIVATE playden_steam_cm)
+    if(BUILD_TESTING)
+        add_test(NAME sls_native_install_runner COMMAND sls_native_install_runner_test)
+    endif()
+endif()

@@ -166,7 +166,7 @@ InstallRunner::Result SteamInstallRunner::InstallApp(const StoredSession& sessio
     HttpClient source_http(source_ca_);
     const auto metadata = sls::ResolveInstallHandoff(id,
         sources,
-        sls::MakeNativeSourceFetch(source_http, cancel), target.depots);
+        fixture_fetch_ ? fixture_fetch_ : sls::MakeNativeSourceFetch(source_http, cancel), target.depots);
     if (cancel.load()) { result.canceled = true; return result; }
     target.depots = metadata.depots;
     // Never log URLs, source text, keys or account identity.

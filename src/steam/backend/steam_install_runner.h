@@ -1,7 +1,7 @@
 #pragma once
 
 #include "steam/backend/cdn_client.h"
-#include "sls/source_catalog.h"
+#include "sls/source_resolver.h"
 #include "steam/backend/cm_client.h"
 #include "steam/backend/depot_installer.h"
 #include "steam/install_service.h"
@@ -18,6 +18,12 @@ class SteamInstallRunner final : public SessionInstallRunner {
  public:
   SteamInstallRunner(SessionRepository& sessions, CmClient& cm, CdnClient& cdn)
       : SessionInstallRunner(sessions), cm_(cm), installer_(cm, cdn) {}
+  // Offline integration tests supply synthetic transport responses to the same
+  // runner and DepotInstaller. Production uses the constructor above.
+  SteamInstallRunner(SessionRepository& sessions, AcquisitionSource& acquisition,
+                     InstallerHooks hooks, sls::SourceFetch fixture_fetch)
+      : SessionInstallRunner(sessions), cm_(acquisition), installer_(std::move(hooks)),
+        fixture_fetch_(std::move(fixture_fetch)) {}
   Result InstallApp(const StoredSession& session, std::uint32_t id, const std::string& root,
                  const std::atomic<bool>& cancel,
                  const std::function<void(std::uint64_t, std::uint64_t, std::uint64_t)>& progress,
@@ -47,7 +53,7 @@ class SteamInstallRunner final : public SessionInstallRunner {
   }
 
  private:
-  CmClient& cm_;
+  AcquisitionSource& cm_;
   DepotInstaller installer_;
   LogFn log_;
   std::function<DownloadTuning()> tuning_;
@@ -55,6 +61,7 @@ class SteamInstallRunner final : public SessionInstallRunner {
   std::function<std::string()> source_url_;
   std::function<std::vector<sls::Source>()> source_list_;
   std::string source_ca_;
+  sls::SourceFetch fixture_fetch_;
 };
 
 // User-facing text for an install failure category.

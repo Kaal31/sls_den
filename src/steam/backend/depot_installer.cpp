@@ -473,8 +473,19 @@ InstallOutcome DepotInstaller::Run(const StoredSession& session, const InstallTa
     outcome.detail = detail;
     return outcome;
   };
-  if (target.app_id == 0 || target.install_root.empty() || target.install_root[0] != '/' ||
-      target.depots.empty() || target.install_root.find("/..") != std::string::npos)
+  // Windows host tests use drive-absolute, forward-slash paths. Keep the
+  // console's existing POSIX-root policy and refuse relative/UNC/device paths.
+  const auto& root = target.install_root;
+#if defined(_WIN32)
+  const bool absolute_root = root.size() > 3 &&
+      ((root[0] >= 'A' && root[0] <= 'Z') || (root[0] >= 'a' && root[0] <= 'z')) &&
+      root[1] == ':' && root[2] == '/' &&
+      root.find(':', 2) == std::string::npos && root.find('\\') == std::string::npos;
+#else
+  const bool absolute_root = !root.empty() && root[0] == '/';
+#endif
+  if (target.app_id == 0 || !absolute_root ||
+      target.depots.empty() || root.find("/..") != std::string::npos)
     return fail(InstallError::kProtocol, "invalid install target");
   if (cancel.load()) return fail(InstallError::kCanceled, "canceled");
   auto trace = [this](const char* step) { if (hooks_.trace) hooks_.trace(step); };
