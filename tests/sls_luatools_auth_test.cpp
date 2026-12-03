@@ -116,6 +116,26 @@ int main() {
   assert(DecodeLuatoolsSessionRecord(encoded,&restored));
   assert(restored.session.refresh_token.empty()&&!restored.received_at);
   assert(AssessLuatoolsSessionTiming(restored.session,restored.received_at,1100)==Timing::UnknownExpiry);
+  // Larger protected-record codecs are opt-in; the legacy adapter retains its
+  // original capacity and field validation. All records here are dummy strings.
+  LuatoolsSessionRecord large_fixture{{std::string(8192,'a'),std::string(8192,'r'),3600},1000};
+  std::string large_encoded;
+  assert(!EncodeLuatoolsSessionRecord(large_fixture,&large_encoded));
+  assert(EncodeLuatoolsSessionRecord(large_fixture,&large_encoded,kProtectedSessionEnvelopeLimit));
+  assert(!DecodeLuatoolsSessionRecord(large_encoded,&restored));
+  assert(DecodeLuatoolsSessionRecord(large_encoded,&restored,kProtectedSessionEnvelopeLimit));
+  assert(restored.session.access_token==large_fixture.session.access_token);
+  assert(restored.session.refresh_token==large_fixture.session.refresh_token);
+  assert(restored.received_at==1000 && restored.session.expires_in==3600);
+  const auto exact_limit=large_encoded.size();
+  assert(EncodeLuatoolsSessionRecord(large_fixture,&large_encoded,exact_limit));
+  assert(!EncodeLuatoolsSessionRecord(large_fixture,&large_encoded,exact_limit-1));
+  assert(!DecodeLuatoolsSessionRecord(large_encoded,&restored,exact_limit-1));
+  assert(!EncodeLuatoolsSessionRecord(original,&large_encoded,0));
+  assert(!DecodeLuatoolsSessionRecord(large_encoded,&restored,kProtectedSessionEnvelopeLimit+1));
+  assert(!EncodeLuatoolsSessionRecord({{std::string(8193,'a'),"",1},1},
+                                      &large_encoded,kProtectedSessionEnvelopeLimit));
+  assert(restored.session.access_token==large_fixture.session.access_token);
   // Account renewal scheduling uses an explicit fake clock and callbacks.
   // It is not connected to live provider transport or the installer.
   using Renewal=AccountRenewalStatus;

@@ -10,10 +10,14 @@ struct LuatoolsSessionRecord {
   LuatoolsSession session;
   std::optional<std::uint64_t> received_at;
 };
-// Windows Credential Manager limits generic credential blobs to 2560 bytes.
+// Keep the legacy Credential Manager limit as the default. Larger envelopes
+// require explicit opt-in by a separately qualified protected storage backend.
 inline constexpr std::size_t kLuatoolsSessionRecordLimit=2560;
-inline bool EncodeLuatoolsSessionRecord(const LuatoolsSessionRecord& record,std::string* output) {
-  if(!output || !ValidLuatoolsToken(record.session.access_token) ||
+inline constexpr std::size_t kProtectedSessionEnvelopeLimit=64*1024;
+inline bool EncodeLuatoolsSessionRecord(const LuatoolsSessionRecord& record,std::string* output,
+                                        std::size_t storage_limit=kLuatoolsSessionRecordLimit) {
+  if(!output || storage_limit==0 || storage_limit>kProtectedSessionEnvelopeLimit ||
+     !ValidLuatoolsToken(record.session.access_token) ||
      (!record.session.refresh_token.empty() && !ValidLuatoolsToken(record.session.refresh_token)) ||
      record.session.expires_in<0 || record.session.expires_in>86400)return false;
   std::string encoded="LDS1\n";
@@ -24,13 +28,15 @@ inline bool EncodeLuatoolsSessionRecord(const LuatoolsSessionRecord& record,std:
   encoded+=record.session.access_token;
   encoded+='\n';
   encoded+=record.session.refresh_token;
-  if(encoded.size()>kLuatoolsSessionRecordLimit){steam::ZeroizeSecret(encoded);return false;}
+  if(encoded.size()>storage_limit){steam::ZeroizeSecret(encoded);return false;}
   steam::ZeroizeSecret(*output);
   *output=std::move(encoded);
   return true;
 }
-inline bool DecodeLuatoolsSessionRecord(std::string_view encoded,LuatoolsSessionRecord* output) {
-  if(!output || encoded.size()>kLuatoolsSessionRecordLimit || encoded.substr(0,5)!="LDS1\n")return false;
+inline bool DecodeLuatoolsSessionRecord(std::string_view encoded,LuatoolsSessionRecord* output,
+                                        std::size_t storage_limit=kLuatoolsSessionRecordLimit) {
+  if(!output || storage_limit==0 || storage_limit>kProtectedSessionEnvelopeLimit ||
+     encoded.size()>storage_limit || encoded.substr(0,5)!="LDS1\n")return false;
   encoded.remove_prefix(5);
   auto line=[&](std::string_view* field){
     auto end=encoded.find('\n');
