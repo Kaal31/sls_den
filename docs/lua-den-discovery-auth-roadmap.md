@@ -3,6 +3,7 @@
 ## Current supported settings
 - Manual Hubcap (`moapikey`) and lua.tools access-token entry remain independent masked credential editors.
 - Windows uses Credential Manager. PS5 needs its own secure-storage adapter; Windows-only credential storage does not make the PS5 path complete.
+- For account records larger than Credential Manager's 2560-byte blob limit, see the design-only proposal in [protected local record storage](protected-storage-capacity-design.md). It is not implemented here; ChatGPT owns eventual account integration.
 - A manually entered token may expire or be revoked. Never label a stored value as verified merely because it exists.
 - Steam account ownership and installation entitlements are handled separately from catalog discovery.
 
