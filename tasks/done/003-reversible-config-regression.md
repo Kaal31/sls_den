@@ -46,3 +46,12 @@ Limitations:
 - Mid-write persistence failures other than an unwritable directory are injected through the test-only `playden::sls::testing::SetPersistenceFault` hook.
 - Not run under the CMake `homebrew-host` preset or on Windows; the Windows rename fallback was exercised via the injected first-rename fault.
 - This PR was not merged.
+
+## Update 2026-12-03 (task 007 follow-ups, PR #3 head ff86f81)
+- The `SetPersistenceFault` global described above no longer exists. Fault injection is per call (`playden::sls::testing::{Apply,Restore}ConfigFixWith{Fault,Hooks}`); production calls never inject faults.
+- An external review (DeepSeek) raised three claims. All three were confirmed with failing fixtures and fixed:
+  1. A failed recovery rename after the replace fallback deleted the backup and left later calls stuck on Conflict. Now nothing is deleted when the target isn't restored, and the next Apply or Restore moves the staged file back (deleting leftovers only after a byte-compare against the backup).
+  2. A failed (disk-full) snapshot or temp write left a partial `.lua-den-applied` or `.lua-den-temp`. Now rolled back; a partial backup copy is also removed.
+  3. Restore now re-runs the path check after the directory step. This narrows but cannot close the race.
+- Symlink and read-only-directory fixtures skip and report where unsupported (unprivileged Windows).
+- Verified on Linux (plain, ASan/UBSan, TSan) and mingw-w64 under Wine. Not verified on real Windows. Details are in the PR #3 comments.
