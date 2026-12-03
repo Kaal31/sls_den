@@ -301,6 +301,103 @@ int main(){
   for(auto& t:pool)t.join();
   check(thread_failures==0,"concurrent per-call fault injection is isolated between threads");
  }
+ // ---- Regressions from the external review of this PR (recovery, partial sidecars, restore path re-check) ----
+ {
+  using namespace playden::sls::testing;
+  const auto side=[](const fs::path& f,const char* suffix){return fs::path(f.string()+suffix);};
+  const auto put=[](const fs::path& f,const std::string& body){std::ofstream o(f,std::ios::binary|std::ios::trunc);o<<body;};
+  // Claim 1: the replacement rename fails AND moving the staged original back fails. The
+  // original bytes must survive in more than one place, and later calls must not be stuck.
+  for(int variant=0;variant<2;++variant) {
+   const std::string name="review-recover"+std::to_string(variant)+".ini";
+   const std::string rel="drive_c/regress/"+name;
+   const auto f=regress/name;
+   put(f,"keep=1\n");
+   ConfigFixTestHooks h;
+   h.faults=variant==0?std::vector<ConfigFixFault>{ConfigFixFault::AllReplaceRenames,ConfigFixFault::RecoveryRename}
+                      :std::vector<ConfigFixFault>{ConfigFixFault::FirstReplaceRename,ConfigFixFault::ReplaceRetryRename,ConfigFixFault::RecoveryRename};
+   check(ApplyConfigFixWithHooks(root,rel,"new=1\n",h)==FixResult::IoError,"claim1: apply reports failure when recovery also fails");
+   check(!fs::exists(f)&&read(side(f,".lua-den-replace-staging"))=="keep=1\n","claim1: original bytes stay in staging");
+   check(fs::exists(side(f,".lua-den-original"))&&read(side(f,".lua-den-original"))=="keep=1\n",
+         "claim1: backup is not deleted while the target is not restored");
+   if(variant==0) {
+    check(ApplyConfigFix(root,rel,"new=1\n")==FixResult::Applied,"claim1: a later apply recovers the original and applies");
+    check(read(f)=="new=1\n"&&!fs::exists(side(f,".lua-den-replace-staging")),"claim1: applied after recovery, staging gone");
+    check(RestoreConfigFix(root,rel)==FixResult::Restored&&read(f)=="keep=1\n"&&no_sidecars(f),"claim1: undo returns the original bytes");
+   } else {
+    check(RestoreConfigFix(root,rel)==FixResult::NotApplied,"claim1: restore after an incomplete apply reports nothing applied");
+    check(read(f)=="keep=1\n"&&no_sidecars(f),"claim1: restore recovers the original and clears leftovers");
+    check(ApplyConfigFix(root,rel,"new=1\n")==FixResult::Applied&&RestoreConfigFix(root,rel)==FixResult::Restored&&
+          read(f)=="keep=1\n"&&no_sidecars(f),"claim1: normal apply/undo works afterwards");
+   }
+  }
+  // Same class, restore side: installing the backup fails and the staged applied file cannot be moved back.
+  for(int variant=0;variant<2;++variant) {
+   const std::string name="review-restore"+std::to_string(variant)+".ini";
+   const std::string rel="drive_c/regress/"+name;
+   const auto f=regress/name;
+   put(f,"keep=1\n");
+   check(ApplyConfigFix(root,rel,"new=1\n")==FixResult::Applied,"claim1b: apply");
+   ConfigFixTestHooks h;
+   h.faults={ConfigFixFault::RestoreBackupRename,ConfigFixFault::RecoveryRename};
+   check(RestoreConfigFixWithHooks(root,rel,h)==FixResult::IoError,"claim1b: restore fails");
+   check(!fs::exists(f)&&read(side(f,".lua-den-restore-staging"))=="new=1\n"&&fs::exists(side(f,".lua-den-original")),
+         "claim1b: applied bytes staged, backup kept");
+   if(variant==0) {
+    check(ApplyConfigFix(root,rel,"other\n")==FixResult::AlreadyApplied&&read(f)=="new=1\n"&&!fs::exists(side(f,".lua-den-restore-staging")),
+          "claim1b: a later apply first recovers the applied file");
+   }
+   check(RestoreConfigFix(root,rel)==FixResult::Restored&&read(f)=="keep=1\n"&&no_sidecars(f),"claim1b: a later restore completes");
+  }
+  // Claim 2: a failed (disk-full style) snapshot or temp write leaves no partial sidecar behind.
+  for(const auto fault:{ConfigFixFault::SnapshotWriteFailure,ConfigFixFault::TempWriteFailure}) {
+   for(int existing=0;existing<2;++existing) {
+    const std::string name=std::string("review-partial-")+(fault==ConfigFixFault::SnapshotWriteFailure?"snap":"temp")+(existing?"-old":"-new")+".ini";
+    const std::string rel="drive_c/regress/"+name;
+    const auto f=regress/name;
+    if(existing)put(f,"keep=1\n");
+    check(ApplyConfigFixWithFault(root,rel,"new=1\n",fault)==FixResult::IoError,"claim2: partial sidecar write reports failure");
+    check(no_sidecars(f),"claim2: no partial sidecar remains");
+    check(existing?read(f)=="keep=1\n":!fs::exists(f),"claim2: target untouched");
+    check(ApplyConfigFix(root,rel,"new=1\n")==FixResult::Applied,"claim2: apply works again");
+    check(RestoreConfigFix(root,rel)==FixResult::Restored&&no_sidecars(f)&&(existing?read(f)=="keep=1\n":!fs::exists(f)),"claim2: undo works again");
+   }
+  }
+  // Claim 3: restore re-checks containment after the directory step (race modelled by a hook).
+  {
+   const auto dir=regress/"swap";
+   const auto real=regress/"swap-real";
+   const auto elsewhere=fs::temp_directory_path()/"lua-den-config-fix-swap-outside";
+   fs::remove_all(elsewhere,ec);fs::remove_all(dir,ec);fs::remove_all(real,ec);
+   fs::create_directories(dir,ec);fs::create_directories(elsewhere,ec);
+   const auto f=dir/"settings.ini";
+   put(f,"keep=1\n");
+   check(ApplyConfigFix(root,"drive_c/regress/swap/settings.ini","new=1\n")==FixResult::Applied,"claim3: apply");
+   fs::remove(f,ec);                                                       // target gone, backup still present
+   put(elsewhere/"settings.ini.lua-den-original","evil=1\n");              // attacker-prepared copy
+   ConfigFixTestHooks h;
+   bool swapped=false;
+   h.after_directory_step=[&]{
+    std::error_code e;
+    fs::rename(dir,real,e);
+    std::error_code l;
+    fs::create_directory_symlink(elsewhere,dir,l);
+    swapped=!e&&!l;
+   };
+   // Symlink creation may be unavailable on Windows; then the scenario cannot be built.
+   if(make_symlink(elsewhere,regress/"swap-probe",true,"restore re-check directory symlink")) {
+    fs::remove(regress/"swap-probe",ec);
+    const auto result=RestoreConfigFixWithHooks(root,"drive_c/regress/swap/settings.ini",h);
+    check(swapped,"claim3: fixture swapped the parent directory");
+    check(result==FixResult::UnsafePath,"claim3: restore rejects a parent swapped to an escaping symlink");
+    check(!fs::exists(elsewhere/"settings.ini"),"claim3: nothing was installed outside the root");
+    fs::remove(dir,ec);fs::rename(real,dir,ec);
+    check(RestoreConfigFix(root,"drive_c/regress/swap/settings.ini")==FixResult::Restored&&read(f)=="keep=1\n",
+          "claim3: the original backup is still restorable afterwards");
+   }
+   fs::remove_all(elsewhere,ec);
+  }
+ }
  const auto ro=regress/"readonly";
  fs::create_directories(ro,ec);
  const auto rofile=ro/"settings.ini";

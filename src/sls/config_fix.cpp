@@ -12,15 +12,27 @@ constexpr std::uintmax_t kMaxBytes=1024*1024;
 // ConfigFixFault::None) can never observe or consume each other's faults.
 class FaultPlan {
  public:
-  explicit FaultPlan(testing::ConfigFixFault armed):armed_(armed) {}
+  explicit FaultPlan(const testing::ConfigFixTestHooks& hooks):armed_(hooks.faults),hook_(hooks.after_directory_step) {}
   bool Take(testing::ConfigFixFault fault) {
-    if(armed_!=fault)return false;
-    armed_=testing::ConfigFixFault::None;
-    return true;
+    for(auto it=armed_.begin();it!=armed_.end();++it)
+      if(*it==fault&&fault!=testing::ConfigFixFault::None){armed_.erase(it);return true;}
+    return false;
   }
+  void AfterDirectoryStep() const {if(hook_)hook_();}
  private:
-  testing::ConfigFixFault armed_;
+  std::vector<testing::ConfigFixFault> armed_;
+  std::function<void()> hook_;
 };
+// Writes `text` and closes the file before returning. With `inject_failure` only half is
+// written and the write is reported as failed (disk-full model).
+bool WriteSidecar(const fs::path& path,std::string_view text,bool inject_failure) {
+  std::ofstream out(path,std::ios::binary|std::ios::trunc);
+  if(!out)return false;
+  const auto size=inject_failure?text.size()/2:text.size();
+  out.write(text.data(),static_cast<std::streamsize>(size));
+  out.flush();
+  return out&&!inject_failure;
+}
 bool SafePath(const fs::path& root,const fs::path& relative,fs::path* target) {
   if(root.empty()||relative.empty()||relative.is_absolute()||relative.has_root_name())return false;
   for(const auto& piece:relative)if(piece==".."||piece=="."||piece.empty())return false;
@@ -63,10 +75,68 @@ void RollbackApply(const Sidecars& sc,bool remove_backup,bool remove_created,
   if(remove_created)RemoveQuietly(sc.created);
   if(remove_backup)RemoveQuietly(sc.backup);
 }
+bool RegularNoSymlink(const fs::path& path) {
+  std::error_code ec;
+  return fs::is_regular_file(path,ec)&&!ec&&!fs::is_symlink(path,ec)&&!ec;
+}
+// True only if both files are readable, bounded and byte-identical.
+bool SameBytes(const fs::path& a,const fs::path& b) {
+  std::error_code ec;
+  if(!RegularNoSymlink(a)||!RegularNoSymlink(b))return false;
+  const auto size=fs::file_size(a,ec);
+  if(ec||size>kMaxBytes||fs::file_size(b,ec)!=size||ec)return false;
+  std::ifstream x(a,std::ios::binary),y(b,std::ios::binary);
+  if(!x||!y)return false;
+  return std::equal(std::istreambuf_iterator<char>(x),std::istreambuf_iterator<char>(),
+                    std::istreambuf_iterator<char>(y),std::istreambuf_iterator<char>());
+}
+// A previous Apply or Restore may have been interrupted after moving a file into a staging
+// sidecar. Put staged data back when that is safe, so later calls are not stuck on it.
+// Nothing is deleted unless the target is verifiably back in its prior state; anything
+// ambiguous is reported as Conflict and left untouched. Returns true when state is usable.
+bool RecoverInterrupted(const Sidecars& sc,const fs::path& target,FixResult* result) {
+  std::error_code ec;
+  const auto fail=[&](FixResult r){*result=r;return false;};
+  // Restore moved the applied file aside and could not install the backup: put it back.
+  if(fs::exists(sc.restore_staging,ec)||ec) {
+    if(ec)return fail(FixResult::IoError);
+    if(fs::is_symlink(sc.restore_staging,ec)||ec)return fail(FixResult::UnsafePath);
+    if(fs::exists(target,ec)||ec)return fail(ec?FixResult::IoError:FixResult::Conflict);
+    fs::rename(sc.restore_staging,target,ec);
+    if(ec)return fail(FixResult::IoError);
+  }
+  if(fs::exists(sc.replace_staging,ec)||ec) {
+    if(ec)return fail(FixResult::IoError);
+    if(fs::is_symlink(sc.replace_staging,ec)||ec)return fail(FixResult::UnsafePath);
+    const bool target_exists=fs::exists(target,ec);
+    if(ec)return fail(FixResult::IoError);
+    if(target_exists) {
+      // An Apply that finished but could not delete the staged original: the staged copy
+      // is redundant only if everything matches what Apply recorded.
+      const bool finished=!fs::exists(sc.temp,ec)&&!ec&&SameBytes(target,sc.applied)&&
+                          SameBytes(sc.replace_staging,sc.backup);
+      if(!finished)return fail(FixResult::Conflict);
+      fs::remove(sc.replace_staging,ec);
+      if(ec)return fail(FixResult::IoError);
+      return true;
+    }
+    fs::rename(sc.replace_staging,target,ec);
+    if(ec)return fail(FixResult::IoError);
+    // An Apply that never finished leaves its temp file, snapshot and backup. Drop them
+    // only once the restored target is byte-identical to the backup.
+    if(fs::exists(sc.temp,ec)&&!ec) {
+      if(!SameBytes(target,sc.backup))return fail(FixResult::Conflict);
+      RemoveQuietly(sc.temp);
+      RemoveQuietly(sc.applied);
+      RemoveQuietly(sc.backup);
+    }
+  }
+  return true;
+}
 }
 static FixResult ApplyImpl(const fs::path& root,const fs::path& relative,std::string_view text,
-                    testing::ConfigFixFault injected){
-  FaultPlan faults(injected);
+                           const testing::ConfigFixTestHooks& hooks){
+  FaultPlan faults(hooks);
   if(text.size()>kMaxBytes)return FixResult::TooLarge;
   fs::path target;
   if(!SafePath(root,relative,&target))return FixResult::UnsafePath;
@@ -76,6 +146,10 @@ static FixResult ApplyImpl(const fs::path& root,const fs::path& relative,std::st
   if(target_exists && fs::is_directory(target,ec))return FixResult::UnsafePath;
   if(ec)return FixResult::IoError;
   const auto sc=MakeSidecars(target);
+  {
+    FixResult recovery=FixResult::IoError;
+    if(!RecoverInterrupted(sc,target,&recovery))return recovery;
+  }
   // Check for interrupted transactions BEFORE producing a backup or marker.
   // Refuse to overwrite any sidecar that might contain recovery data.
   for(const auto& sidecar : {sc.temp,sc.replace_staging,sc.restore_staging}) {
@@ -108,7 +182,10 @@ static FixResult ApplyImpl(const fs::path& root,const fs::path& relative,std::st
   if(existed) {
     if(!fs::is_regular_file(target,ec)||ec||fs::file_size(target,ec)>kMaxBytes||ec)return FixResult::UnsafePath;
     fs::copy_file(target,sc.backup,fs::copy_options::none,ec);
-    if(ec)return FixResult::IoError;
+    if(ec) {
+      RemoveQuietly(sc.backup);   // a failed copy (disk full) may leave a partial file; none existed before
+      return FixResult::IoError;
+    }
     made_backup=true;
     if(faults.Take(testing::ConfigFixFault::AfterOriginalBackup))return fail();
   } else {
@@ -136,17 +213,13 @@ static FixResult ApplyImpl(const fs::path& root,const fs::path& relative,std::st
     return ec?FixResult::IoError:FixResult::Conflict;
   }
   if(ec)return fail();
-  {std::ofstream snapshot(sc.applied,std::ios::binary|std::ios::trunc);
-   if(!snapshot)return fail();
-   snapshot.write(text.data(),static_cast<std::streamsize>(text.size()));
-   snapshot.flush();if(!snapshot)return fail();}
+  // Mark before writing: a failed write may leave a partial file, and no such file existed
+  // before (checked above), so rollback owns it.
   made_applied=true;
+  if(!WriteSidecar(sc.applied,text,faults.Take(testing::ConfigFixFault::SnapshotWriteFailure)))return fail();
   if(faults.Take(testing::ConfigFixFault::AfterAppliedSnapshot))return fail();
-  {std::ofstream out(sc.temp,std::ios::binary|std::ios::trunc);
-   if(!out)return fail();
-   out.write(text.data(),static_cast<std::streamsize>(text.size()));
-   out.flush();if(!out)return fail();}
   made_temp=true;
+  if(!WriteSidecar(sc.temp,text,faults.Take(testing::ConfigFixFault::TempWriteFailure)))return fail();
   if(faults.Take(testing::ConfigFixFault::AfterTempWrite))return fail();
   // Existing file remains protected in the backup until restore.
   const bool fail_all=faults.Take(testing::ConfigFixFault::AllReplaceRenames);
@@ -162,18 +235,24 @@ static FixResult ApplyImpl(const fs::path& root,const fs::path& relative,std::st
        fs::exists(staging,staging_error) || staging_error)return fail();
     fs::rename(target,staging,staging_error);
     if(staging_error)return fail();
+    // Returns true only if the original is back at the target. If it is not, nothing is
+    // deleted: the original stays in the staging file and in the backup, and the next
+    // Apply/Restore moves it back (RecoverInterrupted).
     auto recover_target=[&](){
+      if(faults.Take(testing::ConfigFixFault::RecoveryRename))return false;
       std::error_code recovery;
       fs::rename(staging,target,recovery);
+      return !recovery;
     };
     if(fail_all) {
-      recover_target();
+      if(!recover_target())return FixResult::IoError;
       return fail();
     }
     ec.clear();
-    fs::rename(sc.temp,target,ec);
+    if(faults.Take(testing::ConfigFixFault::ReplaceRetryRename))ec=std::make_error_code(std::errc::io_error);
+    else fs::rename(sc.temp,target,ec);
     if(ec) {
-      recover_target();
+      if(!recover_target())return FixResult::IoError;
       return fail();
     }
     fs::remove(staging,staging_error);
@@ -211,11 +290,15 @@ FixResult InspectConfigFix(const fs::path& root,const fs::path& relative) {
          ? FixResult::Applied : FixResult::Conflict;
 }
 static FixResult RestoreImpl(const fs::path& root,const fs::path& relative,
-                      testing::ConfigFixFault injected){
-  FaultPlan faults(injected);
+                             const testing::ConfigFixTestHooks& hooks){
+  FaultPlan faults(hooks);
   fs::path target;
   if(!SafePath(root,relative,&target))return FixResult::UnsafePath;
   const auto sc=MakeSidecars(target);
+  {
+    FixResult recovery=FixResult::IoError;
+    if(!RecoverInterrupted(sc,target,&recovery))return recovery;
+  }
   std::error_code ec;
   const bool has_backup=fs::exists(sc.backup,ec);
   if(ec)return FixResult::IoError;
@@ -262,7 +345,8 @@ static FixResult RestoreImpl(const fs::path& root,const fs::path& relative,
       if(!fail_restore)fs::rename(sc.backup,target,ec);
       if(fail_restore || ec) {
         std::error_code recovery;
-        fs::rename(sc.restore_staging,target,recovery);
+        if(!faults.Take(testing::ConfigFixFault::RecoveryRename))
+          fs::rename(sc.restore_staging,target,recovery);
         return FixResult::IoError;
       }
       fs::remove(sc.restore_staging,ec);
@@ -270,6 +354,11 @@ static FixResult RestoreImpl(const fs::path& root,const fs::path& relative,
     } else {
       fs::create_directories(target.parent_path(),ec);
       if(ec)return FixResult::IoError;
+      faults.AfterDirectoryStep();
+      // Re-validate containment after the directory step, as Apply does. This narrows but
+      // cannot close the check-then-rename window: without handle-based filesystem calls
+      // a parent swapped after this point is still followed by the rename.
+      if(!SafePath(root,relative,&target))return FixResult::UnsafePath;
       fs::rename(sc.backup,target,ec);
       if(ec)return FixResult::IoError;
     }
@@ -290,17 +379,25 @@ static FixResult RestoreImpl(const fs::path& root,const fs::path& relative,
   return FixResult::NotApplied;
 }
 FixResult ApplyConfigFix(const fs::path& root,const fs::path& relative,std::string_view text){
-  return ApplyImpl(root,relative,text,testing::ConfigFixFault::None);
+  return ApplyImpl(root,relative,text,testing::ConfigFixTestHooks{});
 }
 FixResult RestoreConfigFix(const fs::path& root,const fs::path& relative){
-  return RestoreImpl(root,relative,testing::ConfigFixFault::None);
+  return RestoreImpl(root,relative,testing::ConfigFixTestHooks{});
 }
 FixResult testing::ApplyConfigFixWithFault(const fs::path& root,const fs::path& relative,
                                            std::string_view text,ConfigFixFault fault){
-  return ApplyImpl(root,relative,text,fault);
+  return ApplyImpl(root,relative,text,ConfigFixTestHooks{{fault},{}});
 }
 FixResult testing::RestoreConfigFixWithFault(const fs::path& root,const fs::path& relative,
                                              ConfigFixFault fault){
-  return RestoreImpl(root,relative,fault);
+  return RestoreImpl(root,relative,ConfigFixTestHooks{{fault},{}});
+}
+FixResult testing::ApplyConfigFixWithHooks(const fs::path& root,const fs::path& relative,
+                                           std::string_view text,const ConfigFixTestHooks& hooks){
+  return ApplyImpl(root,relative,text,hooks);
+}
+FixResult testing::RestoreConfigFixWithHooks(const fs::path& root,const fs::path& relative,
+                                             const ConfigFixTestHooks& hooks){
+  return RestoreImpl(root,relative,hooks);
 }
 }

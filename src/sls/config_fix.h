@@ -3,7 +3,9 @@
 // per-game root and vetted replacement payload; no network or manifest execution.
 #include <filesystem>
 #include <string>
+#include <functional>
 #include <string_view>
+#include <vector>
 namespace playden::sls {
 enum class FixResult { Applied, Restored, AlreadyApplied, NotApplied, UnsafePath,
                        TooLarge, Conflict, IoError };
@@ -29,8 +31,25 @@ enum class ConfigFixFault {
   AfterTempWrite,
   FirstReplaceRename,
   AllReplaceRenames,
-  RestoreBackupRename
+  RestoreBackupRename,
+  SnapshotWriteFailure,  // partial .lua-den-applied write, then failure (disk full)
+  TempWriteFailure,      // partial .lua-den-temp write, then failure (disk full)
+  ReplaceRetryRename,    // second rename(temp,target) after the staging fallback fails
+  RecoveryRename         // rename that moves a staged original/applied file back fails
 };
+// Several faults may be armed for one call; each is consumed when reached.
+struct ConfigFixTestHooks {
+  std::vector<ConfigFixFault> faults;
+  // Restore only: runs right after the parent-directory step, to model a concurrent
+  // change of the directory layout between the safety check and the rename.
+  std::function<void()> after_directory_step;
+};
+FixResult ApplyConfigFixWithHooks(const std::filesystem::path& game_root,
+                                  const std::filesystem::path& relative,
+                                  std::string_view replacement,const ConfigFixTestHooks& hooks);
+FixResult RestoreConfigFixWithHooks(const std::filesystem::path& game_root,
+                                    const std::filesystem::path& relative,
+                                    const ConfigFixTestHooks& hooks);
 FixResult ApplyConfigFixWithFault(const std::filesystem::path& game_root,
                                   const std::filesystem::path& relative,
                                   std::string_view replacement,ConfigFixFault fault);
