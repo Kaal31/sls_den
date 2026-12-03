@@ -46,3 +46,8 @@ Branch: `task/016-native-recovery-fixture-audit` (head 285a997) into `windows-pr
 - Do not adopt orphaned directories as jobs. Reconcile through the existing registered-install contract.
 - A journal is bookkeeping, not proof of file integrity. Record the integrity gap for the existing authorized installer; do not treat journal entries as permission or validation of content.
 - Yes, use native atomic replacement for the ordinary job registry on Windows so canceled synthetic jobs cannot reappear. Keep this a narrow local persistence fix, with generated fixtures only and no changes to content access or installer authorization.
+
+## Follow-up — 2026-12-03
+Implemented the approved Windows atomic replace in `InstallService::SaveRegistry` on `task/016-native-recovery-fixture-audit` (head 367eebb, [PR #14](https://github.com/Kaal31/sls_den/pull/14)). On Windows the temporary `.playden-games.tmp` is published with `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`; POSIX `rename` is unchanged. The live registry is never deleted first. `SaveDefaultVolume` and `SaveDismissed` were left alone.
+
+`install_service_test` passed with g++ 14.2 (plain and ASan/UBSan, `detect_leaks=1`). The mingw-w64 build with `windows-playden/install_volumes_windows.cpp`, run under Wine 10 (`/usr/lib/wine/wine64`), now passes the `InterruptedJournalReconcilesOnRestart` post-restart check: canceled jobs do not reappear. A later, pre-existing check in `WaitingJobsDontBlockTheQueue` still fails under Wine because a Windows path uses `\` while the service stores `/`. Not introduced by this change.
