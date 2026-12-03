@@ -11,6 +11,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 #include "steam_id.h"
@@ -673,7 +674,99 @@ void UninstallDeletesFilesWhileDownloading(const std::filesystem::path& base) {
   std::filesystem::remove_all(base);
 }
 
+
+// Synthetic leftover journals: Scan reconciles them against the registry without reading the
+// depot journal for progress. A queued interrupted job starts again; a paused one waits for
+// Resume. Cancel deletes the leftover folder. An install record wins over a leftover journal.
+// A journal with no registry line is not discovered.
+void InterruptedJournalReconcilesOnRestart(const std::filesystem::path& root) {
+  std::filesystem::remove_all(root);
+  struct Cleanup {
+    std::filesystem::path path;
+    ~Cleanup() { std::error_code error; std::filesystem::remove_all(path, error); }
+  } cleanup{root};
+
+  const auto seed_journal = [&](const char* app, const char* payload) {
+    const auto game = root / app;
+    std::filesystem::create_directories(game / ".playden-download");
+    std::ofstream(game / ".playden-download" / "journal") << "#v2 441:11,442:12\n441\t0\tgame.exe\n";
+    std::ofstream(game / "leftover.bin", std::ios::binary) << payload;
+  };
+  std::filesystem::create_directories(root);
+  seed_journal("201", "running-partial");
+  seed_journal("202", "paused-partial");
+  seed_journal("203", "should-stay-installed");
+  std::ofstream(root / "203" / ".playden-install.json") << "{\"install_bytes\":4096}";
+  seed_journal("204", "unregistered");
+  seed_journal("205", "bytes-without-record");
+  std::ofstream(root / ".playden-games") << "201\tinternal\t0\n"
+                                        << "202\tinternal\t0\tpaused\n"
+                                        << "203\tinternal\t4096\n"
+                                        << "205\tinternal\t4096\n";
+
+  Sessions sessions;
+  Runner runner(sessions);
+  runner.block = true;
+  InstallService service(runner, root.string());
+
+  // Record + leftover journal: complete install wins; the journal is not turned into a job.
+  CHECK(Installed(service.Snapshot(), SteamId(203)));
+  CHECK(!JobOf(service.Snapshot(), SteamId(203)));
+  CHECK(std::filesystem::exists(root / "203" / ".playden-download" / "journal"));
+
+  // A journal with no registry line is not discovered.
+  CHECK(!Installed(service.Snapshot(), SteamId(204)));
+  CHECK(!JobOf(service.Snapshot(), SteamId(204)));
+  CHECK(std::filesystem::exists(root / "204" / ".playden-download" / "journal"));
+
+  const auto opened = service.Snapshot();
+  const auto* paused = JobOf(opened, SteamId(202));
+  CHECK(paused && paused->state == InstallJobState::kPaused);
+  CHECK(paused->failure == "Interrupted. Resume to continue.");
+  // Scan does not parse the depot journal for progress; bytes stay zero until a runner reports.
+  CHECK(paused->done_bytes == 0 && paused->total_bytes == 0 && paused->held_bytes == 0);
+  CHECK(std::filesystem::path(service.RootFor(SteamId(202))) == root / "202");
+
+  const auto* stranded = JobOf(opened, SteamId(205));
+  CHECK(stranded && stranded->state == InstallJobState::kPaused);
+  CHECK(stranded->failure == "Interrupted. Resume to continue.");
+
+  // A queued interrupted download (no paused flag) starts again; live progress comes from the
+  // runner, not from leftover journal bytes.
+  AwaitAt(__LINE__, service, [](const InstallSnapshot& s) {
+    const auto* job = JobOf(s, SteamId(201));
+    return job && job->state == InstallJobState::kRunning && job->done_bytes == 10 && job->total_bytes == 100;
+  });
+  CHECK(std::filesystem::exists(root / "201" / "leftover.bin"));
+  CHECK(std::filesystem::path(service.RootFor(SteamId(201))) == root / "201");
+
+  service.Cancel(SteamId(201));
+  AwaitAt(__LINE__, service, [&](const InstallSnapshot& s) {
+    return !JobOf(s, SteamId(201)) && !std::filesystem::exists(root / "201");
+  });
+
+  service.Cancel(SteamId(202));
+  AwaitAt(__LINE__, service, [&](const InstallSnapshot& s) {
+    return !JobOf(s, SteamId(202)) && !std::filesystem::exists(root / "202");
+  });
+
+  runner.block = false;
+  service.Resume(SteamId(205));
+  AwaitAt(__LINE__, service, [](const InstallSnapshot& s) { return Installed(s, SteamId(205)) && !JobOf(s, SteamId(205)); });
+  service.Shutdown();
+
+  Runner again_runner(sessions);
+  InstallService again(again_runner, root.string());
+  const auto restored = again.Snapshot();
+  CHECK(Installed(restored, SteamId(203)) && Installed(restored, SteamId(205)));
+  CHECK(!JobOf(restored, SteamId(201)) && !JobOf(restored, SteamId(202)));
+  CHECK(!Installed(restored, SteamId(201)) && !Installed(restored, SteamId(202)));
+  CHECK(!JobOf(restored, SteamId(204)) && !Installed(restored, SteamId(204)));
+  CHECK(std::filesystem::exists(root / "204" / ".playden-download" / "journal"));
+}
+
 int main() {
+  InterruptedJournalReconcilesOnRestart(std::filesystem::temp_directory_path() / ("playden-journal-reconcile-" + std::to_string(::getpid())));
   FolderCheckGuardsDownloadStart(std::filesystem::temp_directory_path() / ("playden-foldercheck-service-" + std::to_string(::getpid())));
   UninstallDeletesFilesWhileDownloading(std::filesystem::temp_directory_path() /
                                         ("playden-uninstall-service-" + std::to_string(::getpid())));

@@ -5,6 +5,7 @@
 #include <mbedtls/aes.h>
 #include <mbedtls/sha1.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -728,16 +729,29 @@ void ResumesWithoutRefetchingFinishedChunks(const std::filesystem::path& root) {
   world.cancel_after = 2;
   DepotInstaller installer(world.Hooks());
   installer.SetTuning({1, 256});
-  const auto first = installer.Run({}, Target(root), cancel);
+  InstallProgress last_canceled;
+  const auto first = installer.Run({}, Target(root), cancel, [&](const InstallProgress& progress) {
+    last_canceled = progress;
+  });
   CHECK(first.error == InstallError::kCanceled);
+  CHECK(first.progress.download_done > 0 && first.progress.download_done < first.progress.download_total);
+  CHECK(first.progress.download_done == last_canceled.download_done);
+  CHECK(first.progress.held_bytes > 0);
   CHECK(std::filesystem::exists(root / DepotInstaller::kJournalDir));
   CHECK(!std::filesystem::exists(root / DepotInstaller::kInstallRecord));
   cancel = false;
   world.cancel_after = -1;
   world.chunk_calls = 0;
-  const auto second = installer.Run({}, Target(root), cancel);
+  InstallProgress resume_first;
+  bool seen = false;
+  const auto second = installer.Run({}, Target(root), cancel, [&](const InstallProgress& progress) {
+    if (!seen) { resume_first = progress; seen = true; }
+  });
   CHECK(second.error == InstallError::kNone);
+  CHECK(seen && resume_first.download_done == first.progress.download_done);
+  CHECK(resume_first.download_done < resume_first.download_total);
   CHECK(world.chunk_calls == 1);  // only the chunk interrupted by the cancel
+  CHECK(second.progress.download_done == second.progress.download_total);
   CHECK(Read(root / "game.exe") == "MZ-executable-second-chunk");
 }
 
@@ -1014,7 +1028,74 @@ void BrokenManifestIsFetchedAgainElsewhere(const std::filesystem::path& root) {
   CHECK(tries == 4);
 }
 
+// Interrupted local writes: the journal, not leftover file bytes, decides what is finished.
+// Unjournaled regions are fetched again and overwritten; journaled keys are skipped even when
+// the on-disk bytes no longer match (the installer does not re-verify them). A duplicate
+// journal line is counted once. Resume progress starts at the compressed size of those
+// journaled chunks and includes the file's already-allocated bytes.
+void InterruptedLocalWritesFollowTheJournal(const std::filesystem::path& root) {
+  auto world = MakeWorld();
+  CHECK(world.manifests[441].files[0].path == "game.exe");
+  const auto first_chunk = world.manifests[441].files[0].chunks[0];
+  CHECK(first_chunk.offset == 0 && first_chunk.original_size == 14);
+  std::filesystem::create_directories(root / DepotInstaller::kJournalDir);
+  // First 14 bytes are wrong; the journal still records that chunk as done (twice).
+  std::ofstream(root / "game.exe", std::ios::binary) << std::string(14, 'X');
+  std::ofstream(root / DepotInstaller::kJournalDir / "journal")
+      << "#v2 441:11,442:12\n441\t0\tgame.exe\n441\t0\tgame.exe\n";
+  auto hooks = world.Hooks();
+  InstallStats last;
+  hooks.stats = [&](const char* phase, const InstallStats& stats) {
+    if (std::string(phase) == "end") last = stats;
+  };
+  InstallProgress first;
+  bool seen = false;
+  std::uint64_t previous = 0;
+  DepotInstaller installer(hooks);
+  installer.SetTuning({1, 256});
+  std::atomic<bool> cancel{false};
+  const auto outcome = installer.Run({}, Target(root), cancel, [&](const InstallProgress& progress) {
+    if (!seen) { first = progress; seen = true; }
+    CHECK(progress.download_done >= previous);
+    previous = progress.download_done;
+  });
+  CHECK(outcome.error == InstallError::kNone);
+  CHECK(seen && first.download_done == first_chunk.compressed_size);
+  CHECK(first.download_done < first.download_total);
+  CHECK(first.held_bytes >= 14 && first.held_bytes < first.install_total);
+  CHECK(world.chunk_calls == 2);
+  CHECK(last.chunks_skipped == 1);
+  // Journaled region is left as it was; the unjournaled second chunk is overwritten.
+  CHECK(Read(root / "game.exe") == std::string(14, 'X') + "second-chunk");
+  CHECK(Read(root / "DATA/level.dat") == "level-patched" || Read(root / "data/level.dat") == "level-patched");
+  CHECK(outcome.progress.download_done == outcome.progress.download_total);
+  CHECK(!std::filesystem::exists(root / DepotInstaller::kJournalDir));
+}
+
+// A crash after the bytes were written, before the journal recorded them: the same offset is
+// fetched again and the leftover local bytes are overwritten.
+void UnjournaledPartialFileIsRefetched(const std::filesystem::path& root) {
+  auto world = MakeWorld();
+  std::filesystem::create_directories(root / DepotInstaller::kJournalDir);
+  std::ofstream(root / "game.exe", std::ios::binary) << "MZ-executable-XXXXXXXXXXXX";
+  std::ofstream(root / DepotInstaller::kJournalDir / "journal") << "#v2 441:11,442:12\n";
+  InstallProgress first;
+  bool seen = false;
+  DepotInstaller installer(world.Hooks());
+  installer.SetTuning({1, 256});
+  std::atomic<bool> cancel{false};
+  const auto outcome = installer.Run({}, Target(root), cancel, [&](const InstallProgress& progress) {
+    if (!seen) { first = progress; seen = true; }
+  });
+  CHECK(outcome.error == InstallError::kNone);
+  CHECK(seen && first.download_done == 0 && first.held_bytes >= 26);
+  CHECK(world.chunk_calls == 3);
+  CHECK(Read(root / "game.exe") == "MZ-executable-second-chunk");
+  CHECK(!std::filesystem::exists(root / DepotInstaller::kJournalDir));
+}
+
 void RemovesOnlyManagedFolders(const std::filesystem::path& base) {
+
   const auto unmanaged = base / "unmanaged";
   std::filesystem::create_directories(unmanaged);
   std::ofstream(unmanaged / "keep.txt") << "keep";
@@ -1048,6 +1129,15 @@ void RemovesOnlyManagedFolders(const std::filesystem::path& base) {
   CHECK(chmod((managed / "locked").c_str(), 0700) == 0);
   CHECK(RemoveManagedInstall(managed.string()));
   CHECK(!std::filesystem::exists(managed));
+}
+
+// An interrupted download (journal only, no install record) is still a managed folder.
+void RemoveManagedInstallCleansJournalOnlyRoot(const std::filesystem::path& root) {
+  std::filesystem::create_directories(root / DepotInstaller::kJournalDir);
+  std::ofstream(root / DepotInstaller::kJournalDir / "journal") << "#v2 441:11,442:12\n441\t0\tgame.exe\n";
+  std::ofstream(root / "game.exe", std::ios::binary) << std::string(14, 'X');
+  CHECK(RemoveManagedInstall(root.string()));
+  CHECK(!std::filesystem::exists(root));
 }
 
 }  // namespace
@@ -1090,6 +1180,9 @@ int main() {
   BusyCdnIsRetriedAfterAWait(base / "busy");
   NoContentServersSaysWhy(base / "no-servers");
   BrokenManifestIsFetchedAgainElsewhere(base / "manifest");
+  InterruptedLocalWritesFollowTheJournal(base / "journal-bytes");
+  UnjournaledPartialFileIsRefetched(base / "unjournaled-partial");
+  RemoveManagedInstallCleansJournalOnlyRoot(base / "journal-only");
   RemovesOnlyManagedFolders(base);
   std::filesystem::remove_all(base);
   std::puts("depot installer tests passed");
