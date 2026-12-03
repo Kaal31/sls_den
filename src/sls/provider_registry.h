@@ -47,6 +47,13 @@ public:
         return result;
     }
     bool load_disabled_csv(std::string_view csv) {
+        // Match on-disk validation: reject leading, trailing, or repeated
+        // commas without mutating the previous selection. An empty CSV is
+        // valid and means every provider is enabled. Duplicate known IDs
+        // are collapsed; unknown IDs are rejected.
+        if(!csv.empty() && (csv.front()==',' || csv.back()==',' ||
+                            csv.find(",,")!=std::string_view::npos))
+            return false;
         std::set<std::string> next;
         std::size_t pos=0;
         while(pos<csv.size()){

@@ -38,6 +38,10 @@ if(BUILD_TESTING AND NOT PLAYDEN_PLATFORM_PS5)
   add_executable(sls_authorized_depot_plan_test "${CMAKE_SOURCE_DIR}/tests/sls_authorized_depot_plan_test.cpp")
   target_link_libraries(sls_authorized_depot_plan_test PRIVATE sls_manifest)
   add_test(NAME sls_authorized_depot_plan COMMAND sls_authorized_depot_plan_test)
+  add_executable(sls_provider_preferences_test "${CMAKE_SOURCE_DIR}/tests/sls_provider_preferences_test.cpp")
+  target_include_directories(sls_provider_preferences_test PRIVATE "${CMAKE_SOURCE_DIR}/src")
+  target_compile_features(sls_provider_preferences_test PRIVATE cxx_std_20)
+  add_test(NAME sls_provider_preferences COMMAND sls_provider_preferences_test)
 endif()
 
 # Always available in the Windows preview, even with BUILD_TESTING=OFF.
