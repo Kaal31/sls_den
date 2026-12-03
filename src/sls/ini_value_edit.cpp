@@ -50,6 +50,8 @@ bool ValidValue(std::string_view s) {
     if (HasNul(s) || s.find('\n') != std::string_view::npos ||
         s.find('\r') != std::string_view::npos)
         return false;
+    if (s != Trim(s)) return false;
+    if (!s.empty() && (s.front() == ';' || s.front() == '#')) return false;
     for (std::size_t i = 1; i < s.size(); ++i) {
         if ((s[i] == ';' || s[i] == '#') && IsWs(s[i - 1])) return false;
     }
@@ -78,7 +80,7 @@ struct Line {
 IniEditResult Finish(IniEditStatus status, std::string_view text) {
     IniEditResult result;
     result.status = status;
-    result.text.assign(text.data(), text.size());
+    result.text = std::string(text);
     return result;
 }
 
@@ -219,10 +221,10 @@ IniEditResult EditIniValue(std::string_view text,
     IniEditResult result;
     result.status = IniEditStatus::Applied;
     result.text.reserve(next_size);
-    result.text.append(text.data(), target.value_begin);
-    result.text.append(value.data(), value.size());
+    result.text = std::string(text.substr(0, target.value_begin));
+    result.text += value;
     if (pad) result.text.push_back(' ');
-    result.text.append(text.data() + target.value_end, text.size() - target.value_end);
+    result.text += text.substr(target.value_end);
     return result;
 }
 

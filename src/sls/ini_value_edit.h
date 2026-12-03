@@ -41,13 +41,19 @@ struct IniEditResult {
 //   unrelated keys and sections, and each line's LF / CRLF / CR ending are
 //   preserved.
 // - `value` is inserted as given into the existing value region. Newlines, CR,
-//   or NUL in `value` are Malformed. A value that itself contains an inline
-//   comment pattern (whitespace then ';' or '#') is Malformed so a later read
-//   would not split the value.
-// - Comparison for Unchanged trims trailing ASCII spaces and tabs from the
-//   current value; surrounding comments and whitespace are not required in
-//   `value`. Quoted characters are part of the value; this helper does not
-//   add or remove quotes.
+//   or NUL in `value` are Malformed. Leading or trailing ASCII spaces or tabs,
+//   a value that begins with ';' or '#', or a value that contains an inline
+//   comment pattern (whitespace then ';' or '#') are Malformed, so a later
+//   read cannot split or trim the value differently than requested. A later
+//   edit with the same arguments is Unchanged (idempotent). Quoted characters
+//   are part of the value; this helper does not add or remove quotes.
+// - An empty `value` (including a default-constructed string_view) clears the
+//   unique existing key. Empty `text` is Missing, not created. Both are copied
+//   without passing a null data pointer to string assign/append.
+// - Comparison for Unchanged uses the parsed current value, which already has
+//   leading spacing after '=' skipped and trailing spaces or tabs trimmed.
+//   Because `value` itself may not carry those spaces, the compared strings
+//   match only when the caller passes the exact parsed text.
 // - Duplicate section names, duplicate keys in the target section, or a bare
 //   (no '=') line in that section whose trimmed text equals the key, are
 //   Ambiguous. An unclosed or junk-suffixed section header, or an assignment

@@ -240,6 +240,67 @@ int main() {
     check(result.text == "# display\n[ Display ]\nWidth=1024\n",
           "padded section header spelling preserved");
 
+    // External review: a value beginning with ';' or '#' is accepted, then
+    // re-parsed as a comment when the line has spacing after '='.
+    const std::string spaced = "[Audio]\nVolume = 80\n";
+    result = EditIniValue(spaced, "Audio", "Volume", ";quiet");
+    check_status(result, IniEditStatus::Malformed, spaced,
+                 "value beginning with semicolon is rejected");
+    result = EditIniValue(spaced, "Audio", "Volume", "#quiet");
+    check_status(result, IniEditStatus::Malformed, spaced,
+                 "value beginning with hash is rejected");
+    const std::string tight = "[Audio]\nVolume=80\n";
+    result = EditIniValue(tight, "Audio", "Volume", ";quiet");
+    check_status(result, IniEditStatus::Malformed, tight,
+                 "leading semicolon is rejected even without spacing after '='");
+    result = EditIniValue(tight, "Audio", "Volume", "#quiet");
+    check_status(result, IniEditStatus::Malformed, tight,
+                 "leading hash is rejected even without spacing after '='");
+
+    // Successful edits are idempotent: a second pass is Unchanged, which
+    // means a re-parse of the output yields exactly the requested value.
+    result = EditIniValue(source, "Audio", "Volume", "50");
+    check_status(result, IniEditStatus::Applied, source, "idempotency fixture");
+    auto once = result;
+    auto twice = EditIniValue(once.text, "Audio", "Volume", "50");
+    check_status(twice, IniEditStatus::Unchanged, once.text,
+                 "re-edit of an applied value is a no-op");
+
+    // External review: default-constructed string_view has data() == nullptr.
+    const std::string_view null_text{};
+    const std::string_view null_value{};
+    check(null_text.data() == nullptr && null_value.data() == nullptr,
+          "default string_view uses a null data pointer");
+    result = EditIniValue(null_text, "Audio", "Volume", "80");
+    check_status(result, IniEditStatus::Missing, "",
+                 "empty null string_view document is missing, not created");
+    result = EditIniValue(already, "Audio", "Volume", null_value);
+    check_status(result, IniEditStatus::Applied, already,
+                 "empty null string_view value may clear a key");
+    check(result.text == "[Audio]\nVolume=\n",
+          "null string_view value writes an empty assignment");
+    twice = EditIniValue(result.text, "Audio", "Volume", null_value);
+    check_status(twice, IniEditStatus::Unchanged, result.text,
+                 "clearing an already-empty value is a no-op");
+
+    // External review: leading/trailing whitespace in value is never
+    // Unchanged, and leading spaces accumulate on repeat.
+    result = EditIniValue(already, "Audio", "Volume", " 80");
+    check_status(result, IniEditStatus::Malformed, already,
+                 "leading whitespace in value is rejected");
+    result = EditIniValue(already, "Audio", "Volume", "80 ");
+    check_status(result, IniEditStatus::Malformed, already,
+                 "trailing whitespace in value is rejected");
+    result = EditIniValue(already, "Audio", "Volume", "\t50");
+    check_status(result, IniEditStatus::Malformed, already,
+                 "leading tab in value is rejected");
+    result = EditIniValue(already, "Audio", "Volume", "50\t");
+    check_status(result, IniEditStatus::Malformed, already,
+                 "trailing tab in value is rejected");
+    result = EditIniValue(already, "Audio", "Volume", " ");
+    check_status(result, IniEditStatus::Malformed, already,
+                 "whitespace-only value is rejected");
+
     if (g_failures) {
         std::cerr << "sls_ini_value_edit_test: " << g_failures << " assertion(s) failed\n";
         return 1;
