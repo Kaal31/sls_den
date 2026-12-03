@@ -45,10 +45,11 @@ bool SaveStatus(const std::string& state_root, const CloudReport& report) {
 #ifdef _WIN32
   std::error_code directory_error;
   const auto root=std::filesystem::u8path(state_root);
-  if(!std::filesystem::is_directory(root,directory_error)) {
-    if(directory_error || !std::filesystem::create_directory(root,directory_error) || directory_error)
-      return false;
-  }
+  // Same as mkdir: create a missing folder; an existing directory is fine.
+  // is_directory can set an error for a missing path on Windows, which used
+  // to skip create_directory and leave no cloud-status.txt.
+  if(!std::filesystem::create_directory(root,directory_error) && directory_error)
+    return false;
 #else
   struct stat info {};
   if (stat(state_root.c_str(), &info) != 0 && mkdir(state_root.c_str(), 0777) != 0) return false;

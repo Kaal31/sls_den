@@ -11,6 +11,7 @@
 #else
 #include <unistd.h>
 #endif
+#include <string>
 #include <vector>
 #include <mutex>
 #include <thread>
@@ -378,9 +379,97 @@ void NeedsAccountRetryAndRestart() {
   std::filesystem::remove_all(base);
 }
 
+
+void StatusDirectoryPersistence() {
+  // Windows SaveStatus used to treat a missing state folder as a hard error
+  // (is_directory sets directory_error) and never wrote cloud-status.txt.
+  // These cases use synthetic temporary paths only.
+  const auto base = std::filesystem::temp_directory_path() / ("playden-cloud-status-dir-" + std::to_string(ProcessId()));
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  const auto at = [&](GameId id, const std::filesystem::path& root) {
+    return CloudLocation{id, "/games/" + ToKey(id), root.string(), "/bottle"};
+  };
+
+  Sessions sessions;
+  Runner runner;
+  runner.next_check = CloudState::kUpToDate;
+  CloudService service(runner, sessions);
+  service.SetClock([] { return std::int64_t{2'000'000'000}; });
+
+  // Missing directory: the parent exists, the state folder does not. It is created
+  // and the status file is published, which is the Jobs() path that failed under Wine.
+  const auto missing = base / "21";
+  CHECK(!std::filesystem::exists(missing));
+  CHECK(service.Sync(at(SteamId(21), missing)) > 0);
+  AwaitAt(__LINE__, service, [](const CloudSnapshot& s) {
+    auto* r = Of(s, SteamId(21));
+    return r && r->state == CloudState::kUpToDate && r->checked == 2'000'000'000;
+  });
+  CHECK(std::filesystem::is_directory(missing));
+  CHECK(std::filesystem::is_regular_file(missing / "cloud-status.txt"));
+  {
+    std::ifstream status(missing / "cloud-status.txt");
+    std::string body, line;
+    while (std::getline(status, line)) body += line + "\n";
+    CHECK(body.find("state=up-to-date") != std::string::npos);
+  }
+
+  // Invalid path: a regular file where the state directory is expected. Leave it
+  // untouched and do not publish a status file beside or through it.
+  const auto invalid = base / "22";
+  {
+    std::ofstream out(invalid);
+    out << "keep-me\n";
+    CHECK(out.good());
+  }
+  CHECK(std::filesystem::is_regular_file(invalid));
+  CHECK(service.Sync(at(SteamId(22), invalid)) > 0);
+  AwaitAt(__LINE__, service, [](const CloudSnapshot& s) {
+    auto* r = Of(s, SteamId(22));
+    return r && r->state == CloudState::kUpToDate;
+  });
+  CHECK(std::filesystem::is_regular_file(invalid));
+  {
+    std::ifstream in(invalid);
+    std::string text;
+    CHECK(static_cast<bool>(std::getline(in, text)) && text == "keep-me");
+  }
+  CHECK(!std::filesystem::exists(invalid / "cloud-status.txt"));
+
+  // Persistence failure: the state folder exists, but the temporary status name
+  // is already a directory, so the write cannot be published.
+  const auto blocked = base / "23";
+  std::filesystem::create_directories(blocked / "cloud-status.txt.playden-partial");
+  CHECK(service.Sync(at(SteamId(23), blocked)) > 0);
+  AwaitAt(__LINE__, service, [](const CloudSnapshot& s) {
+    auto* r = Of(s, SteamId(23));
+    return r && r->state == CloudState::kUpToDate;
+  });
+  CHECK(!std::filesystem::exists(blocked / "cloud-status.txt"));
+  CHECK(std::filesystem::is_directory(blocked / "cloud-status.txt.playden-partial"));
+  CHECK(!std::filesystem::is_regular_file(blocked / "cloud-status.txt.playden-partial"));
+
+  service.Shutdown();
+
+  // Only the successfully published status comes back after a restart.
+  Runner runner2;
+  CloudService service2(runner2, sessions);
+  service2.Restore(base.string());
+  AwaitAt(__LINE__, service2, [](const CloudSnapshot& s) {
+    return Of(s, SteamId(21)) && Of(s, SteamId(21))->state == CloudState::kUpToDate;
+  });
+  CHECK(Of(service2.Snapshot(), SteamId(21)) && Of(service2.Snapshot(), SteamId(21))->checked == 2'000'000'000);
+  CHECK(!Of(service2.Snapshot(), SteamId(22)));
+  CHECK(!Of(service2.Snapshot(), SteamId(23)));
+  service2.Shutdown();
+  std::filesystem::remove_all(base);
+}
+
 int main() {
   Jobs();
   NeedsAccountRetryAndRestart();
+  StatusDirectoryPersistence();
   Sessions sessions;
   Runner runner;
   CloudService service(runner, sessions);
