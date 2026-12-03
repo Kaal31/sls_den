@@ -129,6 +129,7 @@ static void RunFreshnessTests() {
   Check(before.Load(root),"reload before failed refresh");
   const auto prior=*before.Find(20);
   const auto stored=Slurp(root/"added-games-v3.txt");
+  const auto stored_sidecar=Slurp(root/"added-games-refresh-v4.txt");
   ManifestMetadata bad=Meta(20,0);   // no manifest gid: provider returned nothing usable
   Check(before.RefreshAndCommit(20,"other",bad,t0+kDay,root)==RefreshResult::kRejected,"invalid refresh rejected");
   const auto* kept=before.Find(20);
@@ -609,6 +610,58 @@ static void RunRecoveryEdgeTests() {
   fs::remove_all(root,ec);
 }
 
+// External-review findings on 68cf2c8 (sole unparseable backup; Save/Load size cap).
+static void RunReviewFindingTests() {
+  namespace fs=std::filesystem;
+  const auto root=fs::temp_directory_path()/"sls-registry-review-ci";
+  std::error_code ec;
+  fs::remove_all(root,ec);fs::create_directories(root,ec);
+  // 1. Registry file absent, backup from a newer revision: it must outlive Upsert+Save.
+  const std::string newer="SLS-ADDED-GAMES 5\n620 \"Portal 2\" \"sushi\" 1\n621 123456 1 512\n";
+  WriteFile(root/"added-games-v3.bak",newer);
+  AddedGameRegistry fresh;
+  Check(!fresh.Load(root),"newer-revision sole backup does not load");
+  Check(fresh.Upsert(900,"Fixture")&&fresh.Save(root),"caller saves a fresh registry");
+  int copies=0;
+  for(const auto& entry:fs::directory_iterator(root))
+    if(entry.is_regular_file()&&Slurp(entry.path())==newer)++copies;
+  Check(copies>=1,"unparseable sole backup is quarantined before it is retired");
+  // Same for a corrupt backup, and a failed quarantine must fail the save (backup kept).
+  fs::remove_all(root,ec);fs::create_directories(root,ec);
+  WriteFile(root/"added-games-v3.bak","garbage\n");
+  for(int n=1;n<=99;++n)fs::create_directory(root/("added-games-v3.unreadable-"+std::to_string(n)),ec);
+  AddedGameRegistry blocked;
+  Check(blocked.Upsert(1,"A")&&!blocked.Save(root)&&Slurp(root/"added-games-v3.bak")=="garbage\n"&&
+        !Exists(root/"added-games-v3.txt"),"failed quarantine fails Save and keeps the backup");
+  // A valid backup stays retirable (no quarantine litter).
+  fs::remove_all(root,ec);fs::create_directories(root,ec);
+  WriteFile(root/"added-games-v3.bak","SLS-ADDED-GAMES 3\n620 \"Portal 2\" \"sushi\" 1\n621 123456 1 512\n");
+  AddedGameRegistry ok;
+  Check(ok.Load(root)&&ok.Save(root)&&!Exists(root/"added-games-v3.bak")&&
+        !Exists(root/"added-games-v3.unreadable-1"),"valid backup is retired without quarantine");
+
+  // 2. Save must refuse what Load would refuse, without touching the disk.
+  fs::remove_all(root,ec);fs::create_directories(root,ec);
+  AddedGameRegistry small;
+  Check(small.Upsert(1,"Small")&&small.Save(root),"small registry saves");
+  const auto stored=Slurp(root/"added-games-v3.txt");
+  const auto stored_sidecar=Slurp(root/"added-games-refresh-v4.txt");
+  AddedGameRegistry big;
+  for(std::uint32_t app=1;app<=120;++app) {
+    ManifestMetadata m;m.app_id=app;
+    for(std::uint32_t d=1;d<=4096;++d)m.depots.push_back({4000000000u+d,UINT64_MAX,true,1024*1024});
+    Check(big.Upsert(app,"Big")&&big.ApplyRefresh(app,"sushi",m,1700000000),"build oversize registry");
+  }
+  Check(!big.Save(root),"oversize registry is refused");
+  Check(Slurp(root/"added-games-v3.txt")==stored&&!Exists(root/"added-games-v3.tmp")&&
+        !Exists(root/"added-games-refresh-v4.tmp")&&Slurp(root/"added-games-refresh-v4.txt")==stored_sidecar,
+        "refused save leaves the stored registry and directory untouched");
+  AddedGameRegistry still;
+  Check(still.Load(root)&&still.Find(1)&&!big.Commit(big,root)&&big.entries().size()==120,
+        "stored registry still loads; Commit of oversize snapshot fails");
+  fs::remove_all(root,ec);
+}
+
 int main(){
   const auto root=std::filesystem::temp_directory_path()/"sls-registry-v2-ci";
   std::error_code ec;
@@ -690,6 +743,7 @@ int main(){
   RunFreshnessTests();
   RunDowngradeAndRecoveryTests();
   RunRecoveryEdgeTests();
+  RunReviewFindingTests();
   std::filesystem::remove_all(root,ec);
   std::cout<<"PASS: added-game migration, provenance, persistence and isolation\n";
 }

@@ -246,6 +246,9 @@ public:
     const auto sidecar=root/"added-games-refresh-v4.txt";
     const auto sidecar_temp=root/"added-games-refresh-v4.tmp";
     const auto mirror=SerializeRevision3();
+    // Never write what Load() would refuse to read back (ReadWhole's cap). Nothing on disk
+    // has been touched yet at this point.
+    if(mirror.size()>kMaxFileBytes)return false;
     if(!PreserveExisting(root,target))return false;
     if(!WriteTemp(temp,mirror))return false;
     if(!WriteTemp(sidecar_temp,SerializeRefreshSidecar(Fingerprint(mirror)))) {
@@ -445,7 +448,7 @@ public:
     namespace fs=std::filesystem;
     bool present=false;
     if(!Probe(target,&present))return false;
-    if(!present)return true;
+    if(!present)return PreserveUnreadableBackup(root);   // sole recovery copy may be unknown
     std::string bytes;
     if(!ReadWhole(target,&bytes))return false;   // exists but cannot be read: do not replace
     std::map<std::uint32_t,AddedGameRecord> scratch;
@@ -455,10 +458,9 @@ public:
       return true;
     }
     if(!QuarantineCopy(root,target))return false;
-    bool backup_present=false;
-    const auto backup=root/"added-games-v3.bak";
-    if(!Probe(backup,&backup_present))return false;
-    return !backup_present || QuarantineCopy(root,backup);
+    // The registry file is unusable, so a coexisting backup is the best remaining copy
+    // whatever its state: keep it even if it parses.
+    return PreserveUnreadableBackup(root,true);
   }
   // Replaces `target` with `temp`. `backup` holds the previous file only while a replace is in
   // flight on platforms that refuse to rename over an existing file. A backup is never removed
@@ -490,6 +492,20 @@ public:
     return true;
   }
 private:
+  // A recovery backup this build cannot parse (corrupt or newer revision) is quarantined
+  // before a publish could retire it. A parseable backup stays retirable.
+  static bool PreserveUnreadableBackup(const std::filesystem::path& root,bool always=false) {
+    const auto backup=root/"added-games-v3.bak";
+    bool present=false;
+    if(!Probe(backup,&present))return false;
+    if(!present)return true;
+    std::string bytes;
+    if(!ReadWhole(backup,&bytes))return false;
+    std::map<std::uint32_t,AddedGameRecord> scratch;
+    int version=0;
+    if(!always && Parse(bytes,true,&scratch,&version))return true;
+    return QuarantineCopy(root,backup);
+  }
   static bool CopyOnce(const std::filesystem::path& from,const std::filesystem::path& copy) {
     namespace fs=std::filesystem;
     bool present=false;
