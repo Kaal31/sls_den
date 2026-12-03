@@ -14,7 +14,11 @@
 #include <iterator>
 #include <map>
 #include <string>
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 #include "steam_id.h"
 
@@ -36,6 +40,17 @@ constexpr std::uint32_t kApp = 4242;
 constexpr std::uint64_t kSteamId = 76561197960287930ULL;
 
 std::vector<std::uint8_t> Bytes(const std::string& text) { return std::vector<std::uint8_t>(text.begin(), text.end()); }
+
+// Named distinctly from playden::Bytes so braced File assignments are unambiguous.
+std::vector<std::uint8_t> AsBytes(const std::string& text) { return Bytes(text); }
+
+int ProcessId() {
+#if defined(_WIN32)
+  return _getpid();
+#else
+  return static_cast<int>(::getpid());
+#endif
+}
 
 // Steam's transfer paths arrive URL-encoded; the fake encodes names the same way.
 std::string Encode(const std::string& text) {
@@ -136,6 +151,8 @@ struct FakeCloud {
     std::vector<std::uint8_t> data;
     std::uint64_t time = 0;
     bool zipped = false;
+    RemoteState state = RemoteState::kPresent;
+    bool reupload = false;
   };
   std::map<std::string, File> files;
   std::uint64_t change = 10;
@@ -144,6 +161,9 @@ struct FakeCloud {
   bool corrupt_downloads = false;
   long download_status = 200;  // another status refuses every download
   int download_transport_code = 0;  // nonzero fails every download in transport with this curl code
+  CmError session_error = CmError::kNone;  // nonzero: Check/Apply/QuickCheck never reach Steam
+  int http_calls = 0;
+  int fail_http_after = -1;  // fail the Nth HTTP call (1-based); -1 disables
   std::uint64_t next_batch = 700;
   std::map<std::string, std::vector<std::uint8_t>> pending;  // uploads in the open batch
   std::vector<std::string> pending_deletes;
@@ -163,9 +183,14 @@ struct FakeCloud {
       } else {
         item.AddString(1, name);
       }
-      item.AddBytes(2, Sha1(file.data));
-      item.AddVarint(3, file.time);
-      item.AddVarint(4, file.data.size());
+      if (file.state == RemoteState::kPresent) {
+        item.AddBytes(2, Sha1(file.data));
+        item.AddVarint(3, file.time);
+        item.AddVarint(4, file.data.size());
+      }
+      if (file.state == RemoteState::kForgotten) item.AddVarint(5, 1);
+      else if (file.state == RemoteState::kDeleted) item.AddVarint(5, 2);
+      if (file.reupload) item.AddVarint(9, 1);
       body.AddMessage(2, item);
     }
     return body.bytes();
@@ -243,8 +268,19 @@ struct FakeCloud {
     return CmError::kNone;
   }
 
-  HttpResponse Http(const HttpRequest& request) {
+  HttpResponse Http(const HttpRequest& request, const std::atomic<bool>& cancel) {
     HttpResponse response;
+    if (cancel.load()) {
+      response.error = HttpError::kCanceled;
+      return response;
+    }
+    ++http_calls;
+    if (fail_http_after > 0 && http_calls >= fail_http_after) {
+      response.error = HttpError::kProtocolError;
+      response.transport_code = 56;
+      response.status_code = 0;
+      return response;
+    }
     response.status_code = 200;
     const std::string base = "https://cloud.test";
     CHECK(request.url.rfind(base, 0) == 0);
@@ -278,6 +314,7 @@ struct FakeCloud {
     CloudHooks hooks;
     hooks.session = [this](const StoredSession&, std::uint32_t, const std::atomic<bool>&,
                            const std::function<CmError(const CmClient::ServiceCall&, std::uint64_t)>& work) {
+      if (session_error != CmError::kNone) return session_error;
       const CmClient::ServiceCall call = [this](const std::string& method, const std::vector<std::uint8_t>& body,
                                                 std::vector<std::uint8_t>* reply, int* eresult) {
         return Call(method, body, reply, eresult);
@@ -285,6 +322,10 @@ struct FakeCloud {
       return work(call, steam_id);
     };
     hooks.app_info = [this](const StoredSession&, std::uint32_t app, const std::atomic<bool>&, CmError* error) -> std::optional<CloudSaveInfo> {
+      if (session_error != CmError::kNone) {
+        *error = session_error;
+        return std::nullopt;
+      }
       *error = CmError::kNone;
       auto info = ParseAppInfo(app, kAppInfo);
       CHECK(info.has_value());
@@ -292,7 +333,7 @@ struct FakeCloud {
       else info->cloud.patterns.pop_back();  // the Linux-rooted location is covered by the mapping test
       return info->cloud;
     };
-    hooks.http = [this](const HttpRequest& request, const std::atomic<bool>&) { return Http(request); };
+    hooks.http = [this](const HttpRequest& request, const std::atomic<bool>& cancel) { return Http(request, cancel); };
     hooks.now = [] { return std::int64_t{1'800'000'000}; };
     return hooks;
   }
@@ -411,7 +452,7 @@ void ParsesUfsAndMaps() {
 }
 
 void SyncEndToEnd() {
-  const auto base = std::filesystem::temp_directory_path() / ("playden-cloud-" + std::to_string(::getpid()));
+  const auto base = std::filesystem::temp_directory_path() / ("playden-cloud-" + std::to_string(ProcessId()));
   std::filesystem::remove_all(base);
   GameSaveLocation location{kApp, (base / "game").string(), (base / "prefix").string(), (base / "state").string()};
   std::filesystem::create_directories(location.game_root);
@@ -558,7 +599,7 @@ void SyncEndToEnd() {
 
 void ManagedPrefixAndPlanBinding() {
   const auto base = std::filesystem::temp_directory_path() /
-                    ("playden-cloud-managed-" + std::to_string(getpid()));
+                    ("playden-cloud-managed-" + std::to_string(ProcessId()));
   std::filesystem::remove_all(base);
   const CloudLocation legacy{SteamId(kApp), (base / "game").string(), (base / "cloud").string()};
   CHECK(SteamCloudRunner::SaveLocation(legacy).prefix_root == legacy.state_root + "/prefix");
@@ -604,7 +645,7 @@ void ManagedPrefixAndPlanBinding() {
 }
 
 void QuickCheckAndIndex() {
-  const auto base = std::filesystem::temp_directory_path() / ("playden-cloud-quick-" + std::to_string(::getpid()));
+  const auto base = std::filesystem::temp_directory_path() / ("playden-cloud-quick-" + std::to_string(ProcessId()));
   std::filesystem::remove_all(base);
   GameSaveLocation location{kApp, (base / "game").string(), (base / "prefix").string(), (base / "state").string()};
   std::filesystem::create_directories(location.game_root);
@@ -670,7 +711,7 @@ void QuickCheckAndIndex() {
 void MissingGameFolder() {
   // An uninstalled game keeps its bottle but not its own folder: Cloud files that belong in the game
   // folder are never downloaded, uploaded or deleted.
-  const auto base = std::filesystem::temp_directory_path() / ("playden-cloud-kept-" + std::to_string(::getpid()));
+  const auto base = std::filesystem::temp_directory_path() / ("playden-cloud-kept-" + std::to_string(ProcessId()));
   std::filesystem::remove_all(base);
   GameSaveLocation kept{kApp, "", (base / "prefix").string(), (base / "state").string()};
   const auto docs = base / "prefix/drive_c/users/prospero/Documents/My Games/Cloud Game";
@@ -697,7 +738,218 @@ void MissingGameFolder() {
   std::filesystem::remove_all(base);
 }
 
+void AbsentDeletedConflictsOfflineAndRestart() {
+  // Conflicts for absent and deleted files, disconnect, and a new CloudSync over the same state
+  // folder (a process restart). All data is synthetic; FakeCloud never opens a network.
+  const auto base = std::filesystem::temp_directory_path() / ("playden-cloud-audit-" + std::to_string(ProcessId()));
+  std::filesystem::remove_all(base);
+  GameSaveLocation location{kApp, (base / "game").string(), (base / "prefix").string(), (base / "state").string()};
+  std::filesystem::create_directories(location.game_root);
+  const auto docs = base / "prefix/drive_c/users/prospero/Documents/My Games/Cloud Game";
+  const auto remote_slot = std::string("%WinMyDocuments%My Games/Cloud Game/slot1.sav");
+  const StoredSession session{kSteamId, "account", "refresh", "access", {}};
+  const std::atomic<bool> cancel{false};
+
+  FakeCloud cloud;
+  WriteText(docs / "slot1.sav", "shared");
+  cloud.files[remote_slot] = {AsBytes("shared"), 1'000, false};
+  CloudSync sync(cloud.Hooks());
+  auto plan = sync.Check(session, location, cancel);
+  CHECK(plan.status == PlanStatus::kUpToDate);
+  CHECK(std::filesystem::exists(base / "state/cloud-baseline.txt"));
+
+  // Missing here, unchanged in Cloud: treated as a deliberate local delete and asked.
+  std::filesystem::remove(docs / "slot1.sav");
+  plan = sync.Check(session, location, cancel);
+  CHECK(plan.status == PlanStatus::kConflict && plan.conflicts == 1 && plan.downloads == 0 && plan.uploads == 0);
+  CHECK(!sync.Apply(session, location, plan, Resolution::kAutomatic, false, cancel).ok);
+  auto outcome = sync.Apply(session, location, plan, Resolution::kUseCloud, false, cancel);
+  CHECK(outcome.ok && outcome.downloaded == 1);
+  CHECK(ReadText(docs / "slot1.sav") == "shared");
+
+  std::filesystem::remove(docs / "slot1.sav");
+  plan = sync.Check(session, location, cancel);
+  CHECK(plan.status == PlanStatus::kConflict && plan.conflicts == 1);
+  outcome = sync.Apply(session, location, plan, Resolution::kUseLocal, false, cancel);
+  CHECK(outcome.ok && outcome.removed_remote == 1 && !std::filesystem::exists(docs / "slot1.sav"));
+  CHECK(cloud.files.count(remote_slot) == 0);
+  CHECK(ReadText(base / "state/backup/1800000000/cloud/prefix/drive_c/users/prospero/Documents/My Games/Cloud Game/slot1.sav") ==
+        "shared");
+
+  // Re-establish a trusted pair, then delete only on Cloud: asked, UseCloud removes the local copy.
+  WriteText(docs / "slot1.sav", "shared");
+  cloud.files[remote_slot] = {AsBytes("shared"), 1'000, false};
+  ++cloud.change;
+  CHECK(sync.Check(session, location, cancel).status == PlanStatus::kUpToDate);
+  cloud.files.erase(remote_slot);
+  ++cloud.change;
+  plan = sync.Check(session, location, cancel);
+  CHECK(plan.status == PlanStatus::kConflict && plan.conflicts == 1 && plan.uploads == 0);
+  CHECK(!sync.Apply(session, location, plan, Resolution::kAutomatic, false, cancel).ok);
+  outcome = sync.Apply(session, location, plan, Resolution::kUseCloud, false, cancel);
+  CHECK(outcome.ok && outcome.removed_local == 1);
+  CHECK(!std::filesystem::exists(docs / "slot1.sav"));
+  CHECK(ReadText(base / "state/backup/1800000000/prefix/drive_c/users/prospero/Documents/My Games/Cloud Game/slot1.sav") ==
+        "shared");
+
+  // The same Cloud-side deletion, keeping the local copy, uploads it back.
+  WriteText(docs / "slot1.sav", "shared");
+  cloud.files[remote_slot] = {AsBytes("shared"), 1'000, false};
+  ++cloud.change;
+  CHECK(sync.Check(session, location, cancel).status == PlanStatus::kUpToDate);
+  cloud.files.erase(remote_slot);
+  ++cloud.change;
+  plan = sync.Check(session, location, cancel);
+  CHECK(plan.status == PlanStatus::kConflict);
+  outcome = sync.Apply(session, location, plan, Resolution::kUseLocal, false, cancel);
+  CHECK(outcome.ok && outcome.uploaded == 1);
+  CHECK(cloud.files.at(remote_slot).data == Bytes("shared"));
+
+  // A new Cloud file after a baseline downloads; a new local file uploads without asking.
+  cloud.files["%WinMyDocuments%My Games/Cloud Game/slot2.sav"] = {AsBytes("from cloud"), 2'000, false};
+  ++cloud.change;
+  plan = sync.Check(session, location, cancel);
+  CHECK(plan.status == PlanStatus::kReady && plan.downloads == 1 && plan.conflicts == 0);
+  outcome = sync.Apply(session, location, plan, Resolution::kAutomatic, false, cancel);
+  CHECK(outcome.ok && outcome.downloaded == 1);
+  CHECK(ReadText(docs / "slot2.sav") == "from cloud");
+  WriteText(docs / "slot3.sav", "new here");
+  plan = sync.Check(session, location, cancel);
+  CHECK(plan.status == PlanStatus::kReady && plan.uploads == 1 && !plan.requires_account_confirmation);
+  outcome = sync.Apply(session, location, plan, Resolution::kAutomatic, false, cancel);
+  CHECK(outcome.ok && outcome.uploaded == 1);
+  CHECK(cloud.files.at("%WinMyDocuments%My Games/Cloud Game/slot3.sav").data == Bytes("new here"));
+
+  // A Deleted changelist entry for a still-present, previously synced local file is a conflict.
+  cloud.files["%WinMyDocuments%My Games/Cloud Game/slot3.sav"].state = RemoteState::kDeleted;
+  ++cloud.change;
+  plan = sync.Check(session, location, cancel);
+  CHECK(plan.status == PlanStatus::kConflict && plan.conflicts == 1);
+  cloud.files["%WinMyDocuments%My Games/Cloud Game/slot3.sav"].state = RemoteState::kPresent;
+
+  // A Forgotten Cloud file is unavailable: never downloaded, uploaded or deleted.
+  cloud.files["%WinMyDocuments%My Games/Cloud Game/old.sav"] = {AsBytes("forgotten"), 1'000, false, RemoteState::kForgotten};
+  ++cloud.change;
+  plan = sync.Check(session, location, cancel);
+  bool saw_forgotten = false;
+  for (const auto& decision : plan.decisions) {
+    if (decision.remote_name.find("old.sav") != std::string::npos) {
+      CHECK(decision.action == Action::kUnavailable);
+      saw_forgotten = true;
+    }
+  }
+  CHECK(saw_forgotten && plan.status == PlanStatus::kUpToDate);
+  cloud.files.erase("%WinMyDocuments%My Games/Cloud Game/old.sav");
+
+  // Steam asked for a re-upload of an otherwise identical file: planned as an upload.
+  cloud.files[remote_slot].reupload = true;
+  plan = sync.Check(session, location, cancel);
+  CHECK(plan.status == PlanStatus::kReady && plan.uploads == 1);
+  cloud.files[remote_slot].reupload = false;
+
+  // An unmapped Cloud name is reported, not transferred.
+  cloud.files["%UnknownRoot%secret.dat"] = {AsBytes("nope"), 1'000, false};
+  ++cloud.change;
+  plan = sync.Check(session, location, cancel);
+  CHECK(plan.message.find("outside known save folders") != std::string::npos);
+  CHECK(plan.downloads == 0 && plan.status == PlanStatus::kUpToDate);
+  cloud.files.erase("%UnknownRoot%secret.dat");
+
+  // A local file that changes between Check and Apply is refused; nothing is uploaded.
+  WriteText(docs / "slot1.sav", "edited after check");
+  plan = sync.Check(session, location, cancel);
+  CHECK(plan.status == PlanStatus::kReady && plan.uploads == 1);
+  WriteText(docs / "slot1.sav", "changed again");
+  outcome = sync.Apply(session, location, plan, Resolution::kAutomatic, false, cancel);
+  CHECK(!outcome.ok && outcome.message.find("changed since the check") != std::string::npos);
+  CHECK(cloud.files.at(remote_slot).data == Bytes("shared"));
+  WriteText(docs / "slot1.sav", "shared");
+  CHECK(sync.Check(session, location, cancel).status == PlanStatus::kUpToDate);
+
+  // The signed-in account changing between Check and Apply is refused.
+  WriteText(docs / "slot4.sav", "account test");
+  plan = sync.Check(session, location, cancel);
+  CHECK(plan.status == PlanStatus::kReady && plan.uploads == 1);
+  cloud.steam_id = kSteamId + 1;
+  outcome = sync.Apply(session, location, plan, Resolution::kAutomatic, true, cancel);
+  CHECK(!outcome.ok && outcome.message.find("account changed") != std::string::npos);
+  CHECK(!cloud.files.contains("%WinMyDocuments%My Games/Cloud Game/slot4.sav"));
+  cloud.steam_id = kSteamId;
+  std::filesystem::remove(docs / "slot4.sav");
+  CHECK(sync.Check(session, location, cancel).status == PlanStatus::kUpToDate);
+
+  // Unreachable Steam: Check fails; QuickCheck stays unknown even when local files drifted.
+  cloud.session_error = CmError::kNetwork;
+  plan = sync.Check(session, location, cancel);
+  CHECK(plan.status == PlanStatus::kFailed && plan.message.find("not reachable") != std::string::npos);
+  WriteText(docs / "slot1.sav", "offline edit");
+  CHECK(sync.QuickCheck(session, {location}, cancel) == std::vector<Drift>{Drift::kUnknown});
+  cloud.session_error = CmError::kNone;
+  CHECK(sync.QuickCheck(session, {location}, cancel) == std::vector<Drift>{Drift::kLocal});
+  WriteText(docs / "slot1.sav", "shared");
+  CHECK(sync.Check(session, location, cancel).status == PlanStatus::kUpToDate);
+
+  // A later download failure leaves the already-written file in place: Apply does not roll back.
+  // A following Check/Apply finishes the remainder.
+  cloud.files["%WinMyDocuments%My Games/Cloud Game/slot5.sav"] = {AsBytes("first dl"), 5'000, false};
+  cloud.files["%WinMyDocuments%My Games/Cloud Game/slot6.sav"] = {AsBytes("second dl"), 6'000, false};
+  ++cloud.change;
+  plan = sync.Check(session, location, cancel);
+  CHECK(plan.status == PlanStatus::kReady && plan.downloads == 2);
+  cloud.http_calls = 0;
+  cloud.fail_http_after = 2;
+  outcome = sync.Apply(session, location, plan, Resolution::kAutomatic, false, cancel);
+  CHECK(!outcome.ok);
+  CHECK(ReadText(docs / "slot5.sav") == "first dl");
+  CHECK(!std::filesystem::exists(docs / "slot6.sav"));
+  cloud.fail_http_after = -1;
+  plan = sync.Check(session, location, cancel);
+  CHECK(plan.status == PlanStatus::kReady && plan.downloads == 1);
+  outcome = sync.Apply(session, location, plan, Resolution::kAutomatic, false, cancel);
+  CHECK(outcome.ok && outcome.downloaded == 1);
+  CHECK(ReadText(docs / "slot6.sav") == "second dl");
+
+  // A new CloudSync over the same state folder (a restart) still trusts the baseline.
+  {
+    CloudSync again(cloud.Hooks());
+    CHECK(again.Check(session, location, cancel).status == PlanStatus::kUpToDate);
+    CHECK(again.QuickCheck(session, {location}, cancel) == std::vector<Drift>{Drift::kUnchanged});
+    WriteText(docs / "slot1.sav", "after restart");
+    plan = again.Check(session, location, cancel);
+    CHECK(plan.status == PlanStatus::kReady && plan.uploads == 1 && !plan.first_overwrite &&
+          !plan.requires_account_confirmation);
+    outcome = again.Apply(session, location, plan, Resolution::kAutomatic, false, cancel);
+    CHECK(outcome.ok && outcome.uploaded == 1);
+    CHECK(cloud.files.at(remote_slot).data == Bytes("after restart"));
+  }
+
+  // A conflict still surfaces after restart: Check reads the on-disk baseline, not an in-memory plan.
+  WriteText(docs / "slot1.sav", "local after restart");
+  cloud.files[remote_slot] = {AsBytes("remote after restart"), 9'000, false};
+  ++cloud.change;
+  {
+    CloudSync again(cloud.Hooks());
+    plan = again.Check(session, location, cancel);
+    CHECK(plan.status == PlanStatus::kConflict && plan.conflicts == 1 && !plan.first_overwrite);
+  }
+
+  // Cancel during the HTTP download: the local slot is left alone.
+  WriteText(docs / "slot1.sav", "remote after restart");
+  CHECK(sync.Check(session, location, cancel).status == PlanStatus::kUpToDate);
+  cloud.files["%WinMyDocuments%My Games/Cloud Game/slot7.sav"] = {AsBytes("cancel me"), 1'000, false};
+  ++cloud.change;
+  plan = sync.Check(session, location, cancel);
+  CHECK(plan.status == PlanStatus::kReady && plan.downloads == 1);
+  std::atomic<bool> stopped{true};
+  outcome = sync.Apply(session, location, plan, Resolution::kAutomatic, false, stopped);
+  CHECK(!outcome.ok && outcome.message == "A Cloud save could not be downloaded. Try again.");
+  CHECK(!std::filesystem::exists(docs / "slot7.sav"));
+
+  std::filesystem::remove_all(base);
+}
+
 }  // namespace
+
 
 int main() {
   ManagedPrefixAndPlanBinding();
@@ -706,5 +958,6 @@ int main() {
   SyncEndToEnd();
   QuickCheckAndIndex();
   MissingGameFolder();
+  AbsentDeletedConflictsOfflineAndRestart();
   std::puts("steam cloud tests passed");
 }
