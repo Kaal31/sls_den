@@ -3,7 +3,15 @@
 
 #include <sys/stat.h>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <direct.h>
+#include <filesystem>
 #endif
 
 #include <algorithm>
@@ -144,6 +152,18 @@ constexpr const char* kWaiting = "Waiting. It tries again by itself.";
 bool Exists(const std::string& path) {
   struct stat info {};
   return stat(path.c_str(), &info) == 0;
+}
+
+// Publish the job registry without deleting the live file first.
+// Windows CRT rename fails if the destination exists; POSIX rename replaces it.
+bool ReplaceRegistryFile(const std::string& temporary, const std::string& destination) {
+#ifdef _WIN32
+  return MoveFileExW(std::filesystem::u8path(temporary).c_str(),
+                     std::filesystem::u8path(destination).c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+  return std::rename(temporary.c_str(), destination.c_str()) == 0;
+#endif
 }
 
 // The install record is written when an install finishes, so its time is the finish time.
@@ -402,7 +422,7 @@ void InstallService::SaveRegistry() {
   for (const auto& game : uninstalling_)
     std::fprintf(registry, "%s\t%s\t%llu\tremoving\n", ToKey(game.id).c_str(), game.volume_id.c_str(),
                  static_cast<unsigned long long>(game.install_bytes));
-  if (std::fclose(registry) == 0) std::rename(temporary.c_str(), path.c_str());
+  if (std::fclose(registry) == 0) ReplaceRegistryFile(temporary, path);
 }
 
 void InstallService::SaveDefaultVolume() {
