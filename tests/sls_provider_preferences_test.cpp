@@ -357,6 +357,91 @@ void FailureToSavePreservesUnrelatedSettings() {
         "a successful save leaves no windows replacement backup file");
 }
 
+void InterruptedPublicationRecovery() {
+  TemporaryDirectory directory;
+  const std::string bak_suffix = ".sls-den-save-bak";
+
+  {  // Backup-only state: failed restore left only the backup.
+    const auto path = directory.file("backup-only.txt");
+    WriteBytes(WithNativeSuffix(path, bak_suffix.c_str()), "morrenus,ryuu\n");
+    ProviderSelection loaded;
+    Check(LoadSelection(path, &loaded) && loaded.disabled_csv() == "morrenus,ryuu",
+          "backup-only state recovers the sole valid file");
+    Check(fs::exists(path) && ReadBytes(path) == "morrenus,ryuu\n",
+          "backup-only recovery restores the live file");
+  }
+  {  // Corrupt current + valid backup: backup used, corrupt file never deleted.
+    const auto path = directory.file("corrupt-current.txt");
+    WriteBytes(path, "sushi,,\n");
+    WriteBytes(WithNativeSuffix(path, bak_suffix.c_str()), "twentytwo\n");
+    ProviderSelection loaded;
+    Check(LoadSelection(path, &loaded) && loaded.disabled_csv() == "twentytwo",
+          "corrupt current falls back to a valid backup");
+    Check(ReadBytes(path) == "sushi,,\n" &&
+              fs::exists(WithNativeSuffix(path, bak_suffix.c_str())),
+          "load does not delete or overwrite files when current exists");
+    ProviderSelection next;
+    Check(next.toggle(1) && SaveSelection(path, next) && ReadBytes(path) == "sushi\n" &&
+              !fs::exists(WithNativeSuffix(path, bak_suffix.c_str())),
+          "a later save heals the corrupt file and clears the backup");
+  }
+  {  // Corrupt current, no backup / corrupt backup: fail, leave outputs untouched.
+    const auto path = directory.file("both-bad.txt");
+    WriteBytes(path, "bad,,x\n");
+    WriteBytes(WithNativeSuffix(path, bak_suffix.c_str()), ",bad\n");
+    ProviderSelection loaded;
+    Check(loaded.toggle(0), "sentinel selection prepared");
+    Check(!LoadSelection(path, &loaded) && loaded.disabled_csv() == "ryuu",
+          "invalid current and invalid backup fail without touching output");
+    Check(ReadBytes(path) == "bad,,x\n", "invalid files are preserved");
+  }
+  {  // Stale backup: valid current wins.
+    const auto path = directory.file("stale.txt");
+    WriteBytes(path, "ryuu\n");
+    WriteBytes(WithNativeSuffix(path, bak_suffix.c_str()), "morrenus\n");
+    ProviderSelection loaded;
+    Check(LoadSelection(path, &loaded) && loaded.disabled_csv() == "ryuu",
+          "valid current wins over a stale backup");
+    ProviderSelection next;
+    Check(next.toggle(3) && SaveSelection(path, next) && ReadBytes(path) == "twentytwo\n" &&
+              !fs::exists(WithNativeSuffix(path, bak_suffix.c_str())),
+          "successful save clears a stale backup");
+  }
+  {  // Interrupted publication: leftover partial .tmp is ignored and overwritten.
+    const auto path = directory.file("interrupted.txt");
+    WriteBytes(path, "ryuu\n");
+    WriteBytes(WithNativeSuffix(path, ".tmp"), "partial,,");
+    ProviderSelection loaded;
+    Check(LoadSelection(path, &loaded) && loaded.disabled_csv() == "ryuu",
+          "a leftover temporary file never affects loading");
+    ProviderSelection next;
+    Check(next.toggle(1) && SaveSelection(path, next) && ReadBytes(path) == "sushi\n" &&
+              !fs::exists(WithNativeSuffix(path, ".tmp")),
+          "save after interruption replaces the partial temporary file");
+  }
+  {  // Unicode paths including backup recovery.
+    const auto path = directory.path() / "שחזור-ユニコード" / "בחירה.txt";
+    fs::create_directories(path.parent_path());
+    WriteBytes(WithNativeSuffix(path, bak_suffix.c_str()), "sushi\n");
+    ProviderSelection loaded;
+    Check(LoadSelection(path, &loaded) && loaded.disabled_csv() == "sushi" && fs::exists(path),
+          "unicode path backup-only state recovers");
+    ProviderSelection next;
+    Check(next.toggle(0) && SaveSelection(path, next) && ReadBytes(path) == "ryuu\n",
+          "unicode path replaces an existing file");
+  }
+  {  // Blocked temp write with backup contract present: nothing lost.
+    const auto path = directory.file("blocked.txt");
+    WriteBytes(path, "ryuu\n");
+    const auto tmp = WithNativeSuffix(path, ".tmp");
+    fs::create_directory(tmp);
+    ProviderSelection next;
+    Check(next.toggle(1) && !SaveSelection(path, next) && ReadBytes(path) == "ryuu\n",
+          "blocked temporary write leaves the live file intact");
+    fs::remove_all(tmp);
+  }
+}
+
 void ParentDirectoriesAndUnicodePaths() {
   TemporaryDirectory directory;
   const auto nested = directory.path() / "prefs-יוניקוד" / "nested" / "selection.txt";
@@ -423,6 +508,7 @@ int main() {
   LegacyMigration();
   FailureToSavePreservesUnrelatedSettings();
   ParentDirectoriesAndUnicodePaths();
+  InterruptedPublicationRecovery();
   ExistingSerializationContract();
 
   if (failures != 0) {
