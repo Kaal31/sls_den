@@ -14,3 +14,6 @@ Updated PR #6 (head 6f6b420, commit "Use native atomic replace and recover backu
 - New test InterruptedPublicationRecovery: backup-only, corrupt current, both invalid, stale backup, leftover .tmp, Unicode paths, blocked temp write. Fixtures fail on old header (6 failures), pass on new.
 - Verified: g++ -Wall -Wextra, ASan+UBSan, mingw-w64 static cross-build run under wine (all pass).
 - Not verified: real Windows/NTFS, sharing violations/AV locks, power-loss durability, ctest/PS5 builds.
+
+## Follow-up (external review, DeepSeek)
+Review of PR #6 after 011 raised 4 claims; #1 (unchecked close/no fsync), #2 (unreadable live file fell back to stale backup), #4 (restore race) were real and fixed in 36f037b with fixtures; #3 (shared path.tmp across concurrent processes) is real but out of scope (single-process app) and documented as a limitation. Restore now never replaces an existing live file. Tests: g++ plain, ASan/UBSan, mingw+wine pass. Details: PR #6 comment.
