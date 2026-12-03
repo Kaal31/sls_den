@@ -1,6 +1,6 @@
 # Existing Steam Cloud save mapping and offline conflict audit
 
-Phase 5 should reuse Playden's current Cloud pipeline (`CloudSync`, `SteamCloudRunner`, `CloudService`) rather than add a second synchronizer. This inventory is based on the sources below at `windows-preview-test` head `a5ff781d7363f962432fdb2c58146e460bc058f1` (newer than the validated base `74a98919d15cea7e4e8d5f1b9e30e9ce5353e47c`; the cloud mapping, sync, runner, service and their tests are unchanged between those commits). No production sync, runtime, UI, installer, authentication or workflow files were edited. No real network, credentials or real saves were used.
+Phase 5 should reuse Playden's current Cloud pipeline (`CloudSync`, `SteamCloudRunner`, `CloudService`) rather than add a second synchronizer. This inventory is based on the sources below at `windows-preview-test` head `a5ff781d7363f962432fdb2c58146e460bc058f1` (newer than the validated base `74a98919d15cea7e4e8d5f1b9e30e9ce5353e47c`; the cloud mapping, sync, runner, service and their tests are unchanged between those commits). The inventory itself edited no production sync, runtime, UI, installer, authentication or workflow files; the 021 follow-up changed only `CloudService::SaveStatus` on Windows. No real network, credentials or real saves were used.
 
 Inspected: `src/steam/backend/cloud_mapping.*`, `cloud_sync.*`, `steam_cloud_runner.*`, `src/steam/cloud_service.*`, `tests/cloud_service_test.cpp`, `tests/steam_cloud_test.cpp`. Message codecs in `cloud_messages.*` are noted where they bound the engine.
 
