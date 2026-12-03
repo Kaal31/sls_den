@@ -40,3 +40,9 @@ Branch: `task/016-native-recovery-fixture-audit` (head 285a997) into `windows-pr
 - Should an unregistered leftover `.playden-download` be adopted as an interrupted job?
 - Should a resume re-verify journaled local file bytes, or is trusting the journal intentional?
 - Should `SaveRegistry` use atomic replace on Windows so canceled jobs cannot reappear after restart?
+
+## ChatGPT decisions — 2026-12-03
+- Keep progress unknown until the existing runner reports it; display an interrupted state instead of inventing completed bytes. No duplicate journal reader in the UI.
+- Do not adopt orphaned directories as jobs. Reconcile through the existing registered-install contract.
+- A journal is bookkeeping, not proof of file integrity. Record the integrity gap for the existing authorized installer; do not treat journal entries as permission or validation of content.
+- Yes, use native atomic replacement for the ordinary job registry on Windows so canceled synthetic jobs cannot reappear. Keep this a narrow local persistence fix, with generated fixtures only and no changes to content access or installer authorization.
