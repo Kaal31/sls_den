@@ -9,6 +9,9 @@
 #include <iomanip>
 #include <vector>
 #include <map>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 using namespace playden::sls;
 static void Check(bool ok,const char* msg){if(!ok){std::cerr<<"FAIL: "<<msg<<"\n";std::exit(1);}}
 
@@ -110,9 +113,10 @@ static void RunFreshnessTests() {
         "stale and never-refreshed apps listed in app-id order");
   // Decision: rollback stays "untrusted" (classified, cached data retained) but is not turned
   // into a refresh request on every poll: app 10's last attempt (t0) lies in the future of
-  // now=t0-1, so only the stale (20) and never-refreshed (30) apps are due.
+  // now=t0-1, and app 20's failed attempt (t0+5) also lies in the future and is backing off,
+  // so only the never-refreshed app (30) is due.
   Check(restarted.Freshness(10,t0-1)==MetadataFreshness::kClockRollback&&
-        restarted.AppsNeedingRefresh(t0-1)==std::vector<std::uint32_t>({20,30}),
+        restarted.AppsNeedingRefresh(t0-1)==std::vector<std::uint32_t>({30}),
         "rollback after restart is retained but not re-requested while the clock is unstable");
   Check(!restarted.Freshness(99,t0),"unregistered app has no freshness");
   Check(restarted.RefreshAndCommit(10,"sushi",Meta(10,3),t0-1,root)==RefreshResult::kRefreshed&&
@@ -455,6 +459,156 @@ static void RunDowngradeAndRecoveryTests() {
   std::cout<<"PASS: revision-4 downgrade, migration and interrupted-write recovery\n";
 }
 
+
+// Registry recovery edge cases (task 010). Each block reproduces one failure with a synthetic
+// local fixture; temp directories only.
+static bool Unprivileged() {
+#if defined(_WIN32)
+  return false;
+#else
+  return ::geteuid()!=0;
+#endif
+}
+static void RunRecoveryEdgeTests() {
+  namespace fs=std::filesystem;
+  constexpr std::uint64_t t0=1700000000;
+  const auto root=fs::temp_directory_path()/"sls-registry-recovery-edge-ci";
+  std::error_code ec;
+  const std::string good="SLS-ADDED-GAMES 3\n620 \"Portal 2\" \"sushi\" 1\n621 123456 1 512\n";
+  auto fresh=[&]{fs::remove_all(root,ec);fs::create_directories(root,ec);};
+
+  // A. PublishRegistry must never remove a sole recovery backup before the target exists.
+  fresh();
+  WriteFile(root/"added-games-v3.bak",good);
+  Check(!AddedGameRegistry::PublishRegistry(root/"missing.tmp",root/"added-games-v3.txt",
+                                            root/"added-games-v3.bak"),"publish with no temp fails");
+  Check(Slurp(root/"added-games-v3.bak")==good&&!Exists(root/"added-games-v3.txt"),
+        "failed publish keeps the sole backup");
+  {AddedGameRegistry recovered;
+   Check(recovered.Load(root)&&recovered.Find(620)&&recovered.last_load_report().source==RegistrySource::kBackup,
+         "sole backup still recovers after failed publish");}
+  // Backup is only dropped after the target is published (target-absent success path).
+  WriteFile(root/"added-games-v3.tmp",good);
+  Check(AddedGameRegistry::PublishRegistry(root/"added-games-v3.tmp",root/"added-games-v3.txt",
+                                           root/"added-games-v3.bak")&&
+        Slurp(root/"added-games-v3.txt")==good&&!Exists(root/"added-games-v3.bak"),
+        "publish with absent target succeeds and then drops the obsolete backup");
+
+  // B. Repeated recovery: load from backup, fail saves repeatedly, nothing is lost; then succeed.
+  fresh();
+  WriteFile(root/"added-games-v3.bak",good);
+  fs::create_directory(root/"added-games-v3.tmp",ec);   // blocks every temp write
+  for(int round=0;round<3;++round) {
+    AddedGameRegistry r;
+    Check(r.Load(root)&&r.Find(620)&&r.Find(621)==nullptr&&r.last_load_report().source==RegistrySource::kBackup,
+          "repeated recovery loads from the backup");
+    Check(!r.Save(root)&&Slurp(root/"added-games-v3.bak")==good&&!Exists(root/"added-games-v3.txt"),
+          "failed save during recovery keeps the backup");
+  }
+  fs::remove(root/"added-games-v3.tmp",ec);
+  {AddedGameRegistry r;
+   Check(r.Load(root)&&r.Save(root)&&Exists(root/"added-games-v3.txt")&&!Exists(root/"added-games-v3.bak"),
+         "recovery then save publishes and retires the backup");
+   AddedGameRegistry again;
+   Check(again.Load(root)&&again.Find(620)&&again.last_load_report().source==RegistrySource::kCurrent&&
+         again.Save(root)&&again.Load(root)&&again.Find(620),"recovery is idempotent after publication");}
+
+  // C. A corrupt registry file next to a valid backup: the backup survives the save.
+  fresh();
+  WriteFile(root/"added-games-v3.bak",good);
+  WriteFile(root/"added-games-v3.txt","SLS-ADDED-GAMES 3\ngarbage\n");
+  {AddedGameRegistry r;
+   Check(r.Upsert(900,"Fixture")&&r.Save(root),"save over corrupt target");
+   bool backup_kept=false;
+   for(const auto& entry:fs::directory_iterator(root))
+     if(entry.is_regular_file()&&entry.path().filename().string().find("added-games-v3.")==0&&
+        Slurp(entry.path())==good)backup_kept=true;
+   Check(backup_kept,"valid backup bytes are still on disk after replacing a corrupt registry");}
+
+  // D. PreserveExisting must report failure of the revision-4 backup copy.
+  fresh();
+  const std::string rev4="SLS-ADDED-GAMES 4\n620 \"Portal 2\" \"sushi\" 1 1700000000 1700000000 0\n621 123456 1 512\n";
+  WriteFile(root/"added-games-v3.txt",rev4);
+  fs::create_directory(root/"added-games-v3.rev4.bak",ec);   // not a usable copy destination
+  Check(!AddedGameRegistry::PreserveExisting(root,root/"added-games-v3.txt"),
+        "rev4 copy that cannot be made is a failure");
+  {AddedGameRegistry r;
+   Check(r.Load(root)&&r.Upsert(901,"X")&&!r.Save(root)&&Slurp(root/"added-games-v3.txt")==rev4,
+         "save refuses to replace an unpreserved rev4 file");}
+  fs::remove_all(root/"added-games-v3.rev4.bak",ec);
+  Check(AddedGameRegistry::PreserveExisting(root,root/"added-games-v3.txt")&&
+        Slurp(root/"added-games-v3.rev4.bak")==rev4,"rev4 copy is made when possible");
+  WriteFile(root/"added-games-v3.rev4.bak","something else\n");   // one-time copy is never overwritten
+  Check(AddedGameRegistry::PreserveExisting(root,root/"added-games-v3.txt")&&
+        Slurp(root/"added-games-v3.rev4.bak")=="something else\n","existing rev4 copy is kept");
+
+  // E. Probe errors: an unprobeable registry directory must fail, not look like "missing".
+  fresh();
+  if(Unprivileged()) {
+    fs::create_directory(root/"locked",ec);
+    WriteFile(root/"locked"/"added-games-v3.txt",good);
+    fs::permissions(root/"locked",fs::perms::none,fs::perm_options::replace,ec);
+    AddedGameRegistry r;
+    Check(!r.Load(root/"locked")&&!r.Find(620),"load fails when the registry cannot be probed");
+    Check(!AddedGameRegistry::PreserveExisting(root/"locked",root/"locked"/"added-games-v3.txt"),
+          "preserve fails on a probe error");
+    Check(!AddedGameRegistry::PublishRegistry(root/"a.tmp",root/"locked"/"added-games-v3.txt",
+                                              root/"locked"/"added-games-v3.bak"),
+          "publish fails on a probe error");
+    fs::permissions(root/"locked",fs::perms::owner_all,fs::perm_options::replace,ec);
+    Check(Slurp(root/"locked"/"added-games-v3.txt")==good,"probe-error cases left the file untouched");
+  }
+
+  // F. Write failure (device full) is reported and leaves no temp behind.
+  fresh();
+  if(fs::exists("/dev/full",ec)) {
+    fs::create_symlink("/dev/full",root/"full.tmp",ec);
+    if(!ec)Check(!AddedGameRegistry::WriteTemp(root/"full.tmp",good),"write to a full device fails");
+  }
+  Check(!AddedGameRegistry::WriteTemp(root/"no-such-dir"/"x.tmp",good),"unopenable temp fails");
+  Check(AddedGameRegistry::WriteTemp(root/"ok.tmp",good)&&Slurp(root/"ok.tmp")==good,"normal write succeeds");
+
+  // G. Bounded backoff after failed attempts on stale / never-refreshed data.
+  FreshnessPolicy pol;   // base 15 min, max 24 h
+  AddedGameRecord never;never.app_id=1;
+  Check(RefreshDue(never,t0,pol),"never refreshed with no attempt is due");
+  never.refresh.last_attempt_at=t0;never.refresh.consecutive_failures=1;
+  Check(!RefreshDue(never,t0,pol)&&!RefreshDue(never,t0+899,pol)&&RefreshDue(never,t0+900,pol),
+        "first failure waits the base interval");
+  never.refresh.consecutive_failures=2;
+  Check(!RefreshDue(never,t0+1799,pol)&&RefreshDue(never,t0+1800,pol),"backoff doubles");
+  never.refresh.consecutive_failures=5;
+  Check(!RefreshDue(never,t0+14399,pol)&&RefreshDue(never,t0+14400,pol),"fifth failure waits 4 h");
+  for(std::uint32_t n : {20u,64u,65u,1000u,UINT32_MAX}) {
+    never.refresh.consecutive_failures=n;
+    Check(!RefreshDue(never,t0+86399,pol)&&RefreshDue(never,t0+86400,pol),"backoff is capped without overflow");
+  }
+  AddedGameRecord stale;stale.app_id=2;
+  stale.refresh={t0-30ull*86400,t0,3};
+  Check(!RefreshDue(stale,t0+3599,pol)&&RefreshDue(stale,t0+3600,pol),"stale data backs off too");
+  stale.refresh.consecutive_failures=0;
+  Check(RefreshDue(stale,t0,pol),"stale without failures stays due immediately");
+  FreshnessPolicy tiny;tiny.failure_retry_base_seconds=1;tiny.failure_retry_max_seconds=4;
+  never.refresh.consecutive_failures=4;
+  Check(!RefreshDue(never,t0+3,tiny)&&RefreshDue(never,t0+4,tiny),"policy is injectable");
+  // Attempt in the future of `now` (clock moved back after a failure): wait, but only boundedly.
+  never.refresh={0,t0+600,2};
+  Check(!RefreshDue(never,t0,pol),"small future attempt is not re-requested");
+  never.refresh.last_attempt_at=t0+10*86400;
+  Check(RefreshDue(never,t0,pol),"implausibly distant future attempt cannot block refresh forever");
+  // Rollback classification combines with failures.
+  AddedGameRecord rb;rb.app_id=3;rb.refresh={t0+30*86400ull,t0-7200,6};
+  Check(EvaluateFreshness(rb,t0,pol)==MetadataFreshness::kClockRollback&&
+        !RefreshDue(rb,t0-7200+8*3600-1,pol)&&RefreshDue(rb,t0-7200+8*3600,pol),
+        "rollback after failures uses the longer failure backoff");
+  // Through the registry API.
+  AddedGameRegistry reg;
+  Check(reg.Upsert(5,"Five"),"fixture registration");
+  Check(reg.RecordRefreshFailure(5,t0)&&reg.AppsNeedingRefresh(t0+10).empty()&&
+        reg.AppsNeedingRefresh(t0+900)==std::vector<std::uint32_t>({5}),"registry honours backoff");
+  fs::remove_all(root,ec);
+}
+
 int main(){
   const auto root=std::filesystem::temp_directory_path()/"sls-registry-v2-ci";
   std::error_code ec;
@@ -535,6 +689,7 @@ int main(){
   }
   RunFreshnessTests();
   RunDowngradeAndRecoveryTests();
+  RunRecoveryEdgeTests();
   std::filesystem::remove_all(root,ec);
   std::cout<<"PASS: added-game migration, provenance, persistence and isolation\n";
 }

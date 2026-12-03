@@ -50,6 +50,11 @@ struct FreshnessPolicy {
   // While the clock is classified kClockRollback, do not re-request a refresh more often
   // than this after the last attempt (see RefreshDue).
   std::uint64_t rollback_retry_seconds=60*60;
+  // After consecutive failed attempts on stale or never-refreshed data, wait
+  // min(failure_retry_base_seconds << (failures-1), failure_retry_max_seconds) after the
+  // last attempt before requesting again.
+  std::uint64_t failure_retry_base_seconds=15*60;
+  std::uint64_t failure_retry_max_seconds=24ull*60*60;
 };
 // Everything except kFresh is not known-fresh. Cached data stays usable meanwhile.
 // Schedulers should use RefreshDue()/AppsNeedingRefresh(), which also throttle the
@@ -70,14 +75,34 @@ inline MetadataFreshness EvaluateFreshness(const AddedGameRecord& record,std::ui
 // request on every poll while the clock is unstable: at most one attempt per
 // policy.rollback_retry_seconds, and none while the last attempt itself lies in the future
 // of `now`. No grace period is applied to the classification itself.
+inline std::uint64_t FailureBackoffSeconds(std::uint32_t failures,const FreshnessPolicy& policy) {
+  if(failures==0)return 0;
+  std::uint64_t wait=policy.failure_retry_base_seconds;
+  for(std::uint32_t n=1;n<failures && wait<policy.failure_retry_max_seconds;++n)
+    wait=wait>UINT64_MAX/2?UINT64_MAX:wait*2;
+  return wait<policy.failure_retry_max_seconds?wait:policy.failure_retry_max_seconds;
+}
+// Failed attempts on stale or never-refreshed data back off exponentially (bounded by
+// policy.failure_retry_max_seconds); an attempt that lies in the future of `now` is waited out
+// only while the skew is plausible (no more than the longest wait), so a bogus timestamp can
+// never block refresh forever. Only caller-supplied time is used.
 inline bool RefreshDue(const AddedGameRecord& record,std::uint64_t now,
                        const FreshnessPolicy& policy={}) {
   const auto freshness=EvaluateFreshness(record,now,policy);
-  if(freshness!=MetadataFreshness::kClockRollback)return MetadataNeedsRefresh(freshness);
+  if(freshness==MetadataFreshness::kFresh)return false;
   const auto attempt=record.refresh.last_attempt_at;
-  if(attempt==0)return true;
-  if(attempt>now)return false;
-  return now-attempt>=policy.rollback_retry_seconds;
+  const auto failures=record.refresh.consecutive_failures;
+  const bool rollback=freshness==MetadataFreshness::kClockRollback;
+  if(!rollback && (failures==0 || attempt==0))return true;
+  if(rollback && attempt==0)return true;
+  auto wait=FailureBackoffSeconds(failures,policy);
+  if(rollback && wait<policy.rollback_retry_seconds)wait=policy.rollback_retry_seconds;
+  if(attempt>now) {
+    const auto longest=policy.failure_retry_max_seconds>policy.rollback_retry_seconds
+                           ?policy.failure_retry_max_seconds:policy.rollback_retry_seconds;
+    return attempt-now>longest;
+  }
+  return now-attempt>=wait;
 }
 // Where Load() found the registry, and what became of the separately stored refresh state.
 enum class RegistrySource { kNone, kCurrent, kBackup, kRevision2, kLegacyCatalog };
@@ -260,8 +285,9 @@ public:
       {"added-games-v3.bak",RegistrySource::kBackup,true},
       {"added-games-v2.txt",RegistrySource::kRevision2,false}};
     for(const auto& candidate:candidates) {
-      std::error_code probe;
-      if(!std::filesystem::exists(root/candidate.name,probe))continue;
+      bool present=false;
+      if(!Probe(root/candidate.name,&present))return false;   // cannot tell: never fall back
+      if(!present)continue;
       if(!ReadWhole(root/candidate.name,&bytes))return false;
       report.source=candidate.source;
       current=candidate.current;
@@ -313,18 +339,30 @@ private:
     *out=std::move(data);
     return true;
   }
+public:
+  // exists() that distinguishes "absent" from "cannot tell" (permissions, I/O error).
+  static bool Probe(const std::filesystem::path& file,bool* exists) {
+    std::error_code ec;
+    const auto status=std::filesystem::symlink_status(file,ec);
+    if(status.type()==std::filesystem::file_type::not_found){*exists=false;return true;}
+    if(ec || status.type()==std::filesystem::file_type::none)return false;
+    *exists=true;
+    return true;
+  }
   static bool WriteTemp(const std::filesystem::path& temp,const std::string& body) {
     {
       std::ofstream out(temp,std::ios::binary|std::ios::trunc);
       if(!out)return false;
       out.write(body.data(),static_cast<std::streamsize>(body.size()));
       out.flush();
-      if(out)return true;
+      out.close();   // a failed close is a failed write
+      if(out && !out.fail())return true;
     }
     std::error_code ignored;
     std::filesystem::remove(temp,ignored);
     return false;
   }
+private:
   // FNV-1a 64: detects "different file", not tampering.
   static std::uint64_t Fingerprint(const std::string& bytes) {
     std::uint64_t hash=1469598103934665603ull;
@@ -397,52 +435,89 @@ private:
     for(const auto& [app,state]:states)entries->at(app).refresh=state;
     return RefreshStateRestore::kRestored;
   }
+public:
   // Before the registry file is replaced, keep a copy of anything this build would otherwise
-  // destroy: an unparseable or newer-revision file (quarantined), or an in-place revision-4
-  // file from the earlier layout (one-time copy). Returns false if a needed copy fails.
+  // destroy: an unparseable or newer-revision file (quarantined, together with a recovery
+  // backup it would otherwise make obsolete), or an in-place revision-4 file from the earlier
+  // layout (one-time copy). Returns false if the registry cannot be probed or a needed copy
+  // cannot be made; the caller must then not replace the file.
   static bool PreserveExisting(const std::filesystem::path& root,const std::filesystem::path& target) {
-    std::error_code ec;
-    if(!std::filesystem::exists(target,ec)) return !ec;
+    namespace fs=std::filesystem;
+    bool present=false;
+    if(!Probe(target,&present))return false;
+    if(!present)return true;
     std::string bytes;
     if(!ReadWhole(target,&bytes))return false;   // exists but cannot be read: do not replace
     std::map<std::uint32_t,AddedGameRecord> scratch;
     int version=0;
     if(Parse(bytes,true,&scratch,&version)) {
-      if(version>=4) {
-        const auto copy=root/"added-games-v3.rev4.bak";
-        if(!std::filesystem::exists(copy,ec))
-          std::filesystem::copy_file(target,copy,std::filesystem::copy_options::none,ec);
-      }
+      if(version>=4)return CopyOnce(target,root/"added-games-v3.rev4.bak");
       return true;
     }
-    for(int n=1;n<=99;++n) {
-      const auto copy=root/("added-games-v3.unreadable-"+std::to_string(n));
-      if(std::filesystem::exists(copy,ec))continue;
-      ec.clear();
-      std::filesystem::copy_file(target,copy,std::filesystem::copy_options::none,ec);
-      return !ec;
-    }
-    return false;
+    if(!QuarantineCopy(root,target))return false;
+    bool backup_present=false;
+    const auto backup=root/"added-games-v3.bak";
+    if(!Probe(backup,&backup_present))return false;
+    return !backup_present || QuarantineCopy(root,backup);
   }
+  // Replaces `target` with `temp`. `backup` holds the previous file only while a replace is in
+  // flight on platforms that refuse to rename over an existing file. A backup is never removed
+  // until a published target exists, so a sole recovery copy always survives a failure.
   static bool PublishRegistry(const std::filesystem::path& temp,const std::filesystem::path& target,
                               const std::filesystem::path& backup) {
-    std::error_code ec;
-    std::filesystem::rename(temp,target,ec);
+    namespace fs=std::filesystem;
+    std::error_code ec,ignored;
+    bool target_present=false;
+    if(!Probe(target,&target_present))return false;   // cannot tell: change nothing
+    fs::rename(temp,target,ec);
     if(!ec) {
-      // A leftover backup from an interrupted replace is now obsolete.
-      std::filesystem::remove(backup,ec);
+      fs::remove(backup,ignored);   // target now exists; the backup is obsolete
       return true;
     }
-    // Windows may refuse replacement. Preserve the original if publication fails.
-    std::error_code ignored;
-    std::filesystem::remove(backup,ignored);
+    if(!target_present)return false;   // any backup may be the only copy: leave it alone
+    // Windows may refuse replacement. The target exists, so an older backup is obsolete.
     ec.clear();
-    if(std::filesystem::exists(target,ignored))std::filesystem::rename(target,backup,ec);
-    if(!ec)std::filesystem::rename(temp,target,ec);
-    if(ec && std::filesystem::exists(backup,ignored))
-      std::filesystem::rename(backup,target,ignored);
-    if(!ec)std::filesystem::remove(backup,ignored);
-    return !ec;
+    fs::remove(backup,ignored);
+    fs::rename(target,backup,ec);
+    if(!ec)fs::rename(temp,target,ec);
+    if(ec) {
+      bool restored_needed=false;
+      if(Probe(target,&restored_needed) && !restored_needed)
+        fs::rename(backup,target,ignored);
+      return false;
+    }
+    fs::remove(backup,ignored);
+    return true;
+  }
+private:
+  static bool CopyOnce(const std::filesystem::path& from,const std::filesystem::path& copy) {
+    namespace fs=std::filesystem;
+    bool present=false;
+    if(!Probe(copy,&present))return false;
+    if(present) {
+      std::error_code ec;
+      return fs::is_regular_file(copy,ec) && !ec;   // an earlier copy is kept as is
+    }
+    std::string bytes;
+    if(!ReadWhole(from,&bytes))return false;
+    const auto partial=copy.string()+".part";
+    if(!WriteTemp(partial,bytes))return false;
+    std::error_code ec;
+    fs::rename(partial,copy,ec);
+    if(ec){fs::remove(partial,ec);return false;}
+    return true;
+  }
+  static bool QuarantineCopy(const std::filesystem::path& root,const std::filesystem::path& from) {
+    std::string bytes;
+    if(!ReadWhole(from,&bytes))return false;
+    for(int n=1;n<=99;++n) {
+      const auto copy=root/("added-games-v3.unreadable-"+std::to_string(n));
+      bool present=false;
+      if(!Probe(copy,&present))return false;
+      if(present)continue;
+      return WriteTemp(copy,bytes);
+    }
+    return false;
   }
   // Parses a registry file. `current` selects revisions 3/4 (registry file or its backup)
   // versus revision 2. Never mutates anything but *out, and only on success.
