@@ -442,6 +442,62 @@ void InterruptedPublicationRecovery() {
   }
 }
 
+namespace {
+fs::path g_race_live;
+void RaceWriteLive() { WriteBytes(g_race_live, "twentytwo\n"); }
+struct FaultReset { ~FaultReset() { playden::sls::detail::Faults() = {}; } };
+}  // namespace
+
+void ExternalReviewFaults() {
+  using playden::sls::detail::Faults;
+  TemporaryDirectory directory;
+  FaultReset reset;
+  const std::string bak = ".sls-den-save-bak";
+
+  {  // (1) failed close/sync must not publish or drop the backup.
+    const auto path = directory.file("close.txt");
+    WriteBytes(path, "ryuu\n");
+    WriteBytes(WithNativeSuffix(path, bak.c_str()), "morrenus\n");
+    ProviderSelection next;
+    Check(next.toggle(1), "close fixture selection");
+    Faults().fail_close = true;
+    Check(!SaveSelection(path, next) && ReadBytes(path) == "ryuu\n" &&
+              ReadBytes(WithNativeSuffix(path, bak.c_str())) == "morrenus\n" &&
+              !fs::exists(WithNativeSuffix(path, ".tmp")),
+          "failed close() fails the save, keeps live and backup, removes tmp");
+    Faults() = {};
+    Faults().fail_sync = true;
+    Check(!SaveSelection(path, next) && ReadBytes(path) == "ryuu\n" &&
+              ReadBytes(WithNativeSuffix(path, bak.c_str())) == "morrenus\n" &&
+              !fs::exists(WithNativeSuffix(path, ".tmp")),
+          "failed durable flush fails the save, keeps live and backup");
+    Faults() = {};
+  }
+  {  // (2) present-but-unreadable live file must not fall back to a stale backup.
+    const auto path = directory.file("unreadable.txt");
+    WriteBytes(path, "ryuu\n");
+    WriteBytes(WithNativeSuffix(path, bak.c_str()), "morrenus\n");
+    ProviderSelection loaded;
+    Check(loaded.toggle(3), "sentinel");
+    Faults().unreadable = &path;
+    Check(!LoadSelection(path, &loaded) && loaded.disabled_csv() == "twentytwo" &&
+              ReadBytes(path) == "ryuu\n" &&
+              ReadBytes(WithNativeSuffix(path, bak.c_str())) == "morrenus\n",
+          "unreadable live file fails; output untouched; nothing renamed");
+    Faults() = {};
+  }
+  {  // (4) a live file that appears during restore must never be clobbered.
+    const auto path = directory.file("race.txt");
+    WriteBytes(WithNativeSuffix(path, bak.c_str()), "morrenus\n");
+    g_race_live = path;
+    Faults().before_restore = &RaceWriteLive;
+    ProviderSelection loaded;
+    Check(LoadSelection(path, &loaded) && ReadBytes(path) == "twentytwo\n",
+          "backup restore never replaces a live file that appeared concurrently");
+    Faults() = {};
+  }
+}
+
 void ParentDirectoriesAndUnicodePaths() {
   TemporaryDirectory directory;
   const auto nested = directory.path() / "prefs-יוניקוד" / "nested" / "selection.txt";
@@ -509,6 +565,7 @@ int main() {
   FailureToSavePreservesUnrelatedSettings();
   ParentDirectoriesAndUnicodePaths();
   InterruptedPublicationRecovery();
+  ExternalReviewFaults();
   ExistingSerializationContract();
 
   if (failures != 0) {
