@@ -856,6 +856,8 @@ int main() {
             }
             if(auto app_id=simulation.TakeAddedGameSourceRequest())
                 catalog_worker.Discover(*app_id,simulation.SelectedSlsSources());
+            if(auto generation=simulation.TakeLuatoolsLocalSessionCheck())
+                simulation.UpdateLuatoolsLocalSessionCheck(*generation,playden::sls::LocalSessionStatus::Unavailable);
             if(auto generation=simulation.TakeHubcapAccountCheck())
                 simulation.UpdateHubcapAccountCheck(*generation,{playden::sls::HubcapStatus::Unavailable});
             if(auto result=catalog_worker.PollDiscovery()) {

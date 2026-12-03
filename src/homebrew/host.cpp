@@ -5,6 +5,7 @@
 #include "homebrew/render.hpp"
 #include "homebrew/artwork_backend.hpp"
 #include "homebrew/simulation.hpp"
+#include "sls/credential_adapter.h"
 #include "homebrew/mock_console.hpp"
 #include "homebrew/controller.hpp"
 #include "steam/install_volumes.h"
@@ -837,6 +838,8 @@ int main(int argc, char** argv) {
             else simulation.UpdateAddedGameSourceStatus(*app_id,
                 "Network discovery unavailable · Enable network access in native host");
         }
+        if (auto generation=simulation.TakeLuatoolsLocalSessionCheck())
+            simulation.UpdateLuatoolsLocalSessionCheck(*generation,playden::sls::InspectStoredLuatoolsSession());
         if (auto generation=simulation.TakeHubcapAccountCheck()) {
             if(discovery)discovery->CheckAccount(*generation);
             else simulation.UpdateHubcapAccountCheck(*generation,{playden::sls::HubcapStatus::Unavailable});

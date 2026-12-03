@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "homebrew/render.hpp"
 #include "homebrew/simulation.hpp"
+#include "sls/credential_adapter.h"
 #include "sls/provider_preferences.h"
 #include "sls/provider_discovery.h"
 #include "sls/install_metadata.h"
@@ -550,6 +551,25 @@ setManifestid(620, "123456789")
      StartupError("lua.tools secret leaked after save");return 8;
    }
    Log("Manual lua.tools credential masking smoke test passed");
+   // Local status uses only a synthetic enum; never read real tokens in this test.
+   if(!simulation.action("focus:settings-luatools-local-session") || !simulation.action("cross")) {
+     StartupError("Lua.tools local session status control missing");return 8;
+   }
+   const auto local_check=simulation.TakeLuatoolsLocalSessionCheck();
+   if(!local_check || simulation.TakeLuatoolsLocalSessionCheck()) {
+     StartupError("Lua.tools local check not dispatched exactly once");return 8;
+   }
+   simulation.UpdateLuatoolsLocalSessionCheck(*local_check,playden::sls::LocalSessionStatus::RenewalDue);
+   const auto local_row=std::find_if(simulation.view().rows.begin(),simulation.view().rows.end(),
+       [](const auto& row){return row.key=="settings-luatools-local-session";});
+   if(local_row==simulation.view().rows.end() || local_row->value!="Saved session; renewal due") {
+     StartupError("Lua.tools local session timing status missing");return 8;
+   }
+   simulation.UpdateLuatoolsLocalSessionCheck(*local_check,playden::sls::LocalSessionStatus::Expired);
+   if(simulation.snapshot().find("Saved session expired")!=std::string::npos) {
+     StartupError("Stale local session result accepted");return 8;
+   }
+   Log("Lua.tools local session status and stale result smoke test passed");
    // SDL mouse hitboxes resolve to click-row:<key>. Mouse and Enter must
    // activate the same Settings toggle, not merely move focus.
    if(!simulation.action("route:settings") ||
@@ -1101,6 +1121,8 @@ setManifestid(620, "123456789")
          "Offline preview · Use online preview to check configured SLS sources");
 #endif
      }
+     if(auto generation=simulation.TakeLuatoolsLocalSessionCheck())
+       simulation.UpdateLuatoolsLocalSessionCheck(*generation,playden::sls::InspectStoredLuatoolsSession());
      if(auto generation=simulation.TakeHubcapAccountCheck()) {
 #ifdef PLAYDEN_WINDOWS_PUBLIC_CATALOG
        if(catalog_worker)catalog_worker->CheckAccount(*generation);

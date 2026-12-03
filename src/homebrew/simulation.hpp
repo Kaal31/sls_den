@@ -13,6 +13,7 @@
 #include "sls/steam_catalog_search.h"
 #include "sls/added_game_registry.h"
 #include "sls/hubcap_account_status.h"
+#include "sls/luatools_session_status.h"
 #include <deque>
 #include "sls/source_resolver.h"
 
@@ -744,6 +745,8 @@ public:
     [[nodiscard]] std::optional<std::uint32_t> TakeAddedGameSourceRequest();
     [[nodiscard]] std::optional<std::uint64_t> TakeHubcapAccountCheck();
     void UpdateHubcapAccountCheck(std::uint64_t generation, sls::HubcapAccountStatus result);
+    [[nodiscard]] std::optional<std::uint64_t> TakeLuatoolsLocalSessionCheck();
+    void UpdateLuatoolsLocalSessionCheck(std::uint64_t generation, sls::LocalSessionStatus result);
     [[nodiscard]] const sls::ProviderSelection& SelectedSlsSources() const noexcept { return sls_sources_; }
     void UpdateAddedGameSourceStatus(std::uint32_t app_id, std::string status);
     void UpdateAddedGameDiscovery(std::uint32_t app_id,const sls::Resolution& resolution);
@@ -935,6 +938,10 @@ private:
     std::optional<std::uint64_t> pending_hubcap_check_;
     bool hubcap_checking_ = false;
     std::string hubcap_status_ = "Not checked";
+    std::uint64_t luatools_check_generation_ = 0;
+    std::optional<std::uint64_t> pending_luatools_check_;
+    bool luatools_checking_ = false;
+    std::string luatools_local_status_ = "Not checked";
     std::map<std::uint32_t,std::string> added_source_status_;
     bool CommitAddedGames(sls::AddedGameRegistry next);
     std::set<std::uint32_t> denuvo_known_;

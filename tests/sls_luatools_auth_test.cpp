@@ -1,5 +1,6 @@
 #include "sls/luatools_auth.h"
 #include "sls/luatools_session_record.h"
+#include "sls/luatools_session_status.h"
 #include "sls/account_renewal.h"
 #include "sls/hubcap_account_status.h"
 #include <cassert>
@@ -200,6 +201,15 @@ int main() {
   assert(lifecycle.TickDetailed(1400,detailed,save)==Renewal::InvalidResponse);
   assert(lifecycle.TickDetailed(1500,detailed,save)==Renewal::ReauthenticationRequired);
   assert(detailed_calls==4);
+  using LS=LocalSessionStatus;
+  assert(DescribeLocalSession(original,1039)==LS::StoredFresh);
+  assert(DescribeLocalSession(original,1040)==LS::RenewalDue);
+  assert(DescribeLocalSession(original,1100)==LS::Expired);
+  assert(DescribeLocalSession(original,999)==LS::InvalidClock);
+  assert(DescribeLocalSession({{"manual","",0},std::nullopt},1000)==LS::UnknownExpiry);
+  assert(DescribeLocalSession({},1000)==LS::NoReadableSession);
+  assert(std::string(LocalSessionStatusLabel(LS::StoredFresh))=="Saved session; expiry not reached");
+  assert(std::string(LocalSessionStatusLabel(LS::ManualCredential))=="Manual credential stored; not verified");
   std::atomic<bool> cancel{false};
   int account_calls=0;
   long status=200;

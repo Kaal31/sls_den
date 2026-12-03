@@ -878,6 +878,15 @@ void Simulation::UpdateHubcapAccountCheck(std::uint64_t generation,sls::HubcapAc
     }
     rebuild_view();
 }
+std::optional<std::uint64_t> Simulation::TakeLuatoolsLocalSessionCheck() {
+    return std::exchange(pending_luatools_check_,std::nullopt);
+}
+void Simulation::UpdateLuatoolsLocalSessionCheck(std::uint64_t generation,sls::LocalSessionStatus result) {
+    if(generation!=luatools_check_generation_ || !luatools_checking_)return;
+    luatools_checking_=false;
+    luatools_local_status_=sls::LocalSessionStatusLabel(result);
+    rebuild_view();
+}
 void Simulation::UpdateAddedGameSourceStatus(std::uint32_t app_id,std::string status) {
     if(active_added_source_request_==app_id) {
         active_added_source_request_.reset();
@@ -5574,6 +5583,10 @@ void Simulation::rebuild_view() {
                               "Hubcap account status","hubcap-account-check");
             account.value=hubcap_status_;
             account.subtitle="Read-only credential check; never authorizes game content";
+            auto& local_session=add("settings-luatools-local-session",RowKind::Action,
+                                    "Lua.tools local session status","luatools-local-session-check");
+            local_session.value=luatools_local_status_;
+            local_session.subtitle="Local expiry check only; not an online account verification";
         }
         if (live()) {
             auto& source = add("settings-manifest-source", RowKind::Action, "Lua Den · Manifest source", "manifest-source-edit");
@@ -6151,6 +6164,12 @@ void Simulation::commit_editor() {
                 pending_hubcap_check_.reset();
                 hubcap_checking_=false;
                 hubcap_status_="Not checked";
+            }
+            if(saved && id=="luatools") {
+                ++luatools_check_generation_;
+                pending_luatools_check_.reset();
+                luatools_checking_=false;
+                luatools_local_status_="Not checked";
             }
             auto& existing=sls_preview_keys_[id];
             steam::ZeroizeSecret(existing);
@@ -7070,6 +7089,12 @@ void Simulation::activate() {
             hubcap_checking_=true;
             hubcap_status_="Checking…";
             pending_hubcap_check_=++hubcap_check_generation_;
+        }
+    } else if(action_name=="luatools-local-session-check") {
+        if(!luatools_checking_) {
+            luatools_checking_=true;
+            luatools_local_status_="Checking local session";
+            pending_luatools_check_=++luatools_check_generation_;
         }
     } else if(action_name.rfind("sls-default-toggle-",0)==0) {
         const std::string idx=action_name.substr(19);

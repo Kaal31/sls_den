@@ -2,6 +2,8 @@
 // Windows host adapter. No Windows APIs are used by provider_registry.h or source_resolver.
 #include "sls/provider_registry.h"
 #include "sls/luatools_session_record.h"
+#include "sls/luatools_session_status.h"
+#include <ctime>
 #include <string>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -148,6 +150,19 @@ inline bool ClearLuatoolsSessionRecord() {
     return access && refresh && erase(L"SLS Den/lua.tools/session-v1");
 }
 inline void ClearLuatoolsSessionTokens() { (void)ClearLuatoolsSessionRecord(); }
+// No network request. Only a non-secret local status is returned to the UI.
+inline LocalSessionStatus InspectStoredLuatoolsSession() {
+    LuatoolsSessionRecord record;
+    if(!ReadLuatoolsSessionRecord(&record))
+        return HasStoredKey("luatools")?LocalSessionStatus::ManualCredential:
+                                       LocalSessionStatus::NoReadableSession;
+    const auto now=std::time(nullptr);
+    const auto status=now<0?LocalSessionStatus::InvalidClock:
+        DescribeLocalSession(record,static_cast<std::uint64_t>(now));
+    steam::ZeroizeSecret(record.session.access_token);
+    steam::ZeroizeSecret(record.session.refresh_token);
+    return status;
+}
 
 #else
 inline bool HasStoredKey(const std::string&) {return false;}
@@ -159,5 +174,6 @@ inline bool ClearLuatoolsSessionRecord() {return false;}
 inline bool StoreLuatoolsSessionTokens(const std::string&,const std::string&) {return false;}
 inline bool ReadLuatoolsSessionTokens(std::string* a,std::string* r) {if(a)a->clear();if(r)r->clear();return false;}
 inline void ClearLuatoolsSessionTokens() {}
+inline LocalSessionStatus InspectStoredLuatoolsSession() {return LocalSessionStatus::Unavailable;}
 #endif
 } // namespace playden::sls
