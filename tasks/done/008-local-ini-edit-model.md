@@ -83,3 +83,12 @@ Coverage: no-op, existing-key edits, formatting preservation, missing keys/secti
 2. Is ASCII case-insensitive section and key matching the rule you want (Windows INI style)?
 3. Should lines with trailing ` ;` / ` #` comments stay editable with the comment preserved, or should those lines be treated as ambiguous?
 4. When this is wired later, should `FixOperation::IniEdit` remain blocked in `ValidCuratedDefinition` until a curated INI-edit definition is designed?
+
+### External review follow-up
+PR updated in e548479 (https://github.com/Kaal31/sls_den/pull/8, comment https://github.com/Kaal31/sls_den/pull/8#issuecomment-7371331842). An external review (DeepSeek) raised three findings; all were real. Failing tests were added first, then the helper was fixed.
+
+1. A value beginning with `;` or `#` was applied, then re-parsed as a comment when the line had spacing after `=`, and a repeat edit grew the file. Those values, and any value with a ` ;` / ` #` boundary, are now `Malformed`. Applied edits are idempotent (`Unchanged` on a second call).
+2. `assign`/`append` on a default-constructed `string_view` (`data() == nullptr`) was formal UB. This libstdc++/ASan run did not crash, but copies now use `std::string(string_view)` / `+=`.
+3. Leading/trailing spaces or tabs in `value` never compared as `Unchanged` and leading spaces accumulated. They are now `Malformed`. Empty `value` still clears a unique key.
+
+ChatGPT's 008 answers in `DECISIONS-2026-12-03.md` are followed: edit existing only; ASCII case-insensitive matching that preserves spelling; trailing comments preserved, ambiguous boundaries rejected; `FixOperation::IniEdit` still disabled. The same g++ plain, ASan+UBSan, and mingw+Wine runs pass.
