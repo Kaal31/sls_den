@@ -28,3 +28,6 @@ Commit 68cf2c8 pushed to `task/001-registration-metadata-freshness` (PR #1, on t
 
 ### Questions
 None.
+
+### Addendum: external review follow-up (ffcc525)
+An external reviewer (DeepSeek) found two further real issues in 68cf2c8, fixed in ffcc525 on PR #1 (fixtures failed first): (1) an unparseable/newer-revision `.bak` with the registry file absent was retired by publish without quarantine — now quarantined to `unreadable-N`, Save fails if the copy fails; (2) Save could write more than Load's 16 MiB cap — Save now refuses before touching disk. Tests: g++ plain, ASan/UBSan, mingw-w64 under Wine all pass; downgrade re-verified with a base-header binary. Comment: see PR #1.
