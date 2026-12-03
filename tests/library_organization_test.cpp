@@ -2,14 +2,19 @@
 #include "library/query.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <system_error>
+#include <thread>
+#ifndef _WIN32
 #include <sys/stat.h>
-#include <sys/time.h>
-#include <unistd.h>
+#endif
 #include "steam_id.h"
 
 namespace {
@@ -22,20 +27,99 @@ void Check(bool value, const char* message) {
   }
 }
 
+// Works in C++17 (u8string is std::string) and C++20 (std::u8string).
+std::string Utf8(const std::filesystem::path& path) {
+  const auto bytes = path.u8string();
+  return std::string(bytes.begin(), bytes.end());
+}
+
 class TemporaryDirectory {
  public:
   TemporaryDirectory() {
-    char value[] = "/tmp/playden-organization-XXXXXX";
-    if (const char* path = mkdtemp(value)) path_ = path;
+    std::error_code error;
+    const auto root = std::filesystem::temp_directory_path(error);
+    if (error) {
+      Check(false, "resolves the process temporary directory");
+      return;
+    }
+    static std::atomic<std::uint64_t> sequence{0};
+    const auto tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    for (int attempt = 0; attempt < 128; ++attempt) {
+      const auto stamp = static_cast<std::uint64_t>(
+          std::chrono::steady_clock::now().time_since_epoch().count());
+      const auto n = sequence.fetch_add(1, std::memory_order_relaxed);
+      auto candidate =
+          root / ("playden-organization-" + std::to_string(stamp) + "-" +
+                  std::to_string(tid) + "-" + std::to_string(n));
+      if (std::filesystem::create_directory(candidate, error) && !error) {
+        // Windows storage only applies a private ACL when it creates the
+        // root. Pass a child that does not exist yet so EnsureRootDirectory
+        // can create it. The unique parent is still removed on cleanup.
+        parent_ = std::move(candidate);
+        path_ = parent_ / "root";
+        break;
+      }
+    }
+    Check(!parent_.empty(), "creates a unique portable temporary test directory");
   }
+
+  TemporaryDirectory(const TemporaryDirectory&) = delete;
+  TemporaryDirectory& operator=(const TemporaryDirectory&) = delete;
+
   ~TemporaryDirectory() {
-    if (!path_.empty()) { std::error_code error; std::filesystem::remove_all(path_, error); }
+    if (parent_.empty()) return;
+    std::error_code error;
+    std::filesystem::remove_all(parent_, error);
   }
-  const std::string& path() const { return path_; }
+
+  std::string path() const { return Utf8(path_); }
+
+  std::filesystem::path file(const std::string& name) const {
+    return path_ / std::filesystem::u8path(name);
+  }
 
  private:
-  std::string path_;
+  std::filesystem::path parent_;
+  std::filesystem::path path_;
 };
+
+std::filesystem::path FilePath(const TemporaryDirectory& directory, const std::string& name) {
+  return directory.file(name);
+}
+
+bool Exists(const TemporaryDirectory& directory, const std::string& name) {
+  std::error_code error;
+  return std::filesystem::exists(FilePath(directory, name), error);
+}
+
+#ifndef _WIN32
+bool OwnerOnlyFile(const TemporaryDirectory& directory, const std::string& name) {
+  struct stat info {};
+  return stat(FilePath(directory, name).string().c_str(), &info) == 0 &&
+         (info.st_mode & 0777) == 0600;
+}
+#endif
+
+// Sets a file's modification time to `seconds` since the Unix epoch.
+bool Touch(const std::filesystem::path& path, long seconds) {
+  std::error_code error;
+  const auto desired =
+      std::chrono::system_clock::from_time_t(static_cast<std::time_t>(seconds));
+  const auto file_now = std::filesystem::file_time_type::clock::now();
+  const auto sys_now = std::chrono::system_clock::now();
+  const auto delta = desired - sys_now;
+  const auto file_time =
+      file_now + std::chrono::duration_cast<
+                     std::filesystem::file_time_type::clock::duration>(delta);
+  std::filesystem::last_write_time(path, file_time, error);
+  return !error;
+}
+
+playden::Storage OpenStorage(const TemporaryDirectory& directory) {
+  playden::Storage storage(directory.path());
+  Check(storage.EnsureRootDirectory().ok(), "storage root is created");
+  return storage;
+}
 
 constexpr std::uint64_t kFirstAccount = 76561198000000001ULL;
 constexpr std::uint64_t kSecondAccount = 76561198000000002ULL;
@@ -89,7 +173,7 @@ playden::OrganizationSnapshot Example() {
 
 void V1RoundTripAndIsolation() {
   TemporaryDirectory directory;
-  playden::Storage storage(directory.path());
+  playden::Storage storage = OpenStorage(directory);
   playden::OrganizationStore store(storage);
   auto expected = Example();
   expected.schema_version = 1;
@@ -108,15 +192,15 @@ void V1RoundTripAndIsolation() {
   Check(!store.SaveV1(0, expected).ok() && !store.LoadV1(0).ok() && !store.Clear(0).ok(),
         "zero account identity is rejected");
 
-  struct stat info {};
-  Check(stat((directory.path() + "/" + Path(kFirstAccount)).c_str(), &info) == 0,
-        "organization file exists");
-  Check((info.st_mode & 0777) == 0600, "organization file is owner-only");
+  Check(Exists(directory, Path(kFirstAccount)), "organization file exists");
+#ifndef _WIN32
+  Check(OwnerOnlyFile(directory, Path(kFirstAccount)), "organization file is owner-only");
+#endif
 }
 
 void RejectsInvalidValuesWithoutReplacingGoodData() {
   TemporaryDirectory directory;
-  playden::Storage storage(directory.path());
+  playden::Storage storage = OpenStorage(directory);
   playden::OrganizationStore store(storage);
   const auto expected = Example();
   Check(store.Save(kDevice, expected).ok(), "baseline organization saves");
@@ -184,18 +268,20 @@ void RejectsInvalidValuesWithoutReplacingGoodData() {
 
   auto changed = expected;
   changed.query = "replacement";
-  const std::string temporary_path = directory.path() + "/" + kV2Path + ".tmp";
-  Check(mkdir(temporary_path.c_str(), 0700) == 0, "write-failure blocker creates");
+  const auto temporary_path = FilePath(directory, kV2Path + ".tmp");
+  std::error_code blocker_error;
+  Check(std::filesystem::create_directory(temporary_path, blocker_error) && !blocker_error,
+        "write-failure blocker creates");
   Check(!store.Save(kDevice, changed).ok(), "atomic private write failure propagates");
   const auto retained = store.Load(kDevice);
   Check(retained.ok() && retained.value() && *retained.value() == expected,
         "atomic write failure preserves the previous organization file");
-  rmdir(temporary_path.c_str());
+  std::filesystem::remove(temporary_path, blocker_error);
 }
 
 void V1RejectsDamagedAndOversizedFiles() {
   TemporaryDirectory directory;
-  playden::Storage storage(directory.path());
+  playden::Storage storage = OpenStorage(directory);
   playden::OrganizationStore store(storage);
   Check(store.SaveV1(kFirstAccount, Example()).ok(), "corruption fixture saves");
   const auto stored = storage.Read(Path(kFirstAccount));
@@ -242,7 +328,7 @@ void V1RejectsDamagedAndOversizedFiles() {
 
 void V1RejectsSemanticCollectionNamesOnLoad() {
   TemporaryDirectory directory;
-  playden::Storage storage(directory.path());
+  playden::Storage storage = OpenStorage(directory);
   playden::OrganizationStore store(storage);
   auto snapshot = Example();
   snapshot.collections[0].name = "Alpha";
@@ -271,7 +357,7 @@ void V1RejectsSemanticCollectionNamesOnLoad() {
 
 void V1PreservesOrphanedPersonalState() {
   TemporaryDirectory directory;
-  playden::Storage storage(directory.path());
+  playden::Storage storage = OpenStorage(directory);
   playden::OrganizationStore store(storage);
   auto snapshot = Example();
   snapshot.selected_game_id = SteamId(999999);
@@ -287,7 +373,7 @@ void V1PreservesOrphanedPersonalState() {
 
 void ClearRemovesFinalAndTemporaryFiles() {
   TemporaryDirectory directory;
-  playden::Storage storage(directory.path());
+  playden::Storage storage = OpenStorage(directory);
   playden::OrganizationStore store(storage);
   Check(store.Save(kDevice, Example()).ok(), "clear fixture saves");
   Check(storage.WriteAtomicPrivate(kV2Path + ".tmp", {'s', 't', 'a', 'l', 'e'}).ok(),
@@ -302,7 +388,7 @@ void ClearRemovesFinalAndTemporaryFiles() {
 }
 
 void SelectionDoesNotConsumeAnnotationCapacity() {
-  TemporaryDirectory directory;playden::Storage storage(directory.path());playden::OrganizationStore store(storage);
+  TemporaryDirectory directory;playden::Storage storage = OpenStorage(directory);playden::OrganizationStore store(storage);
   playden::OrganizationSnapshot value;
   for(std::uint32_t id=1;id<=10000;++id)value.favorites.insert(SteamId(id));
   value.selected_game_id= SteamId(20000);
@@ -313,7 +399,7 @@ void SelectionDoesNotConsumeAnnotationCapacity() {
 }
 
 void SharedValidationMatchesEncodedBoundary() {
-  TemporaryDirectory directory;playden::Storage storage(directory.path());playden::OrganizationStore store(storage);
+  TemporaryDirectory directory;playden::Storage storage = OpenStorage(directory);playden::OrganizationStore store(storage);
   playden::OrganizationSnapshot value;
   for(std::uint32_t id=1;id<=255;++id)value.notes[SteamId(id)]=std::string(4096,'x');
   value.notes[SteamId(256)]=std::string(1327,'x');
@@ -331,20 +417,9 @@ void SharedValidationMatchesEncodedBoundary() {
 
 const playden::GameId kLocalGame = playden::GameId::Local("0b8f6c1e-4d2a-4f3b-9a1c-2e5d7f8a9b0c");
 
-// Sets a file's modification time to `seconds` since the epoch.
-bool Touch(const std::string& path, long seconds) {
-  const timeval times[2] = {{seconds, 0}, {seconds, 0}};
-  return utimes(path.c_str(), times) == 0;
-}
-
-bool Exists(const TemporaryDirectory& directory, const std::string& name) {
-  struct stat info {};
-  return stat((directory.path() + "/" + name).c_str(), &info) == 0;
-}
-
 void V2RoundTripsEveryStore() {
   TemporaryDirectory directory;
-  playden::Storage storage(directory.path());
+  playden::Storage storage = OpenStorage(directory);
   playden::OrganizationStore store(storage);
   auto expected = Example();
   expected.favorites.insert(kLocalGame);
@@ -378,15 +453,17 @@ void V2RoundTripsEveryStore() {
   auto invalid = expected;
   invalid.favorites.insert(playden::GameId{playden::Store::kLocal, "not-a-uuid"});
   Check(!store.Save(kDevice, invalid).ok(), "an invalid game is rejected");
-  struct stat info {};
-  Check(stat((directory.path() + "/" + kV2Path).c_str(), &info) == 0 && (info.st_mode & 0777) == 0600,
-        "organization.v2 is owner-only");
+#ifndef _WIN32
+  Check(OwnerOnlyFile(directory, kV2Path), "organization.v2 is owner-only");
+#else
+  Check(Exists(directory, kV2Path), "organization.v2 exists");
+#endif
 }
 
 // Corrupt organization.v2 fails the load like a corrupt .v1 did; it never falls back to the merge.
 void V2DamagedFailsWithoutMerging() {
   TemporaryDirectory directory;
-  playden::Storage storage(directory.path());
+  playden::Storage storage = OpenStorage(directory);
   playden::OrganizationStore store(storage);
   auto legacy = Example();
   Check(store.SaveV1(kFirstAccount, legacy).ok(), "legacy fixture saves");
@@ -431,7 +508,7 @@ void V2DamagedFailsWithoutMerging() {
 
 void MergesEveryAccount() {
   TemporaryDirectory directory;
-  playden::Storage storage(directory.path());
+  playden::Storage storage = OpenStorage(directory);
   playden::OrganizationStore store(storage);
   // Older account: its own collection IDs collide with the newer one's.
   playden::OrganizationSnapshot older;
@@ -469,9 +546,9 @@ void MergesEveryAccount() {
         "misnamed fixtures write");
   // The newer file is the second account's, although its account number sorts later and the
   // other account was written last.
-  Check(Touch(directory.path() + "/" + Path(kFirstAccount), 1700000000) &&
-            Touch(directory.path() + "/" + Path(kSecondAccount), 1800000000) &&
-            Touch(directory.path() + "/" + Path(kThirdAccount), 1900000000),
+  Check(Touch(FilePath(directory, Path(kFirstAccount)), 1700000000) &&
+            Touch(FilePath(directory, Path(kSecondAccount)), 1800000000) &&
+            Touch(FilePath(directory, Path(kThirdAccount)), 1900000000),
         "modification times set");
   const auto first_before = storage.Read(Path(kFirstAccount));
   const auto second_before = storage.Read(Path(kSecondAccount));
@@ -522,7 +599,7 @@ void MergesEveryAccount() {
 
 void MergeWithoutLegacyFilesIsMissing() {
   TemporaryDirectory directory;
-  playden::Storage storage(directory.path());
+  playden::Storage storage = OpenStorage(directory);
   playden::OrganizationStore store(storage);
   Check(storage.WriteAtomicPrivate(Path(kFirstAccount), {'b', 'a', 'd'}).ok(), "damaged legacy fixture writes");
   const auto loaded = store.Load(kDevice);
@@ -532,14 +609,14 @@ void MergeWithoutLegacyFilesIsMissing() {
 
 void MergePastTheLimitsKeepsTheNewestFile() {
   TemporaryDirectory directory;
-  playden::Storage storage(directory.path());
+  playden::Storage storage = OpenStorage(directory);
   playden::OrganizationStore store(storage);
   playden::OrganizationSnapshot older, newer;
   for (std::uint32_t id = 1; id <= 6000; ++id) older.favorites.insert(SteamId(id));
   for (std::uint32_t id = 6001; id <= 12000; ++id) newer.favorites.insert(SteamId(id));
   Check(store.SaveV1(kFirstAccount, older).ok() && store.SaveV1(kSecondAccount, newer).ok(), "large fixtures save");
-  Check(Touch(directory.path() + "/" + Path(kFirstAccount), 1700000000) &&
-            Touch(directory.path() + "/" + Path(kSecondAccount), 1800000000),
+  Check(Touch(FilePath(directory, Path(kFirstAccount)), 1700000000) &&
+            Touch(FilePath(directory, Path(kSecondAccount)), 1800000000),
         "modification times set");
   const auto loaded = store.Load(kDevice);
   Check(loaded.ok() && loaded.value() && loaded.value()->favorites == newer.favorites,
@@ -556,7 +633,7 @@ void MergePastTheLimitsKeepsTheNewestFile() {
 // Extraction of a shared helper is deferred to Phase 2.
 void SyntheticLibraryFilterFixtures() {
   TemporaryDirectory directory;
-  playden::Storage storage(directory.path());
+  playden::Storage storage = OpenStorage(directory);
   playden::OrganizationStore store(storage);
   const auto imported = kLocalGame;
   const auto imported_street =
