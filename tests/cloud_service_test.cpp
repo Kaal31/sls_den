@@ -6,7 +6,11 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 #include <mutex>
 #include <thread>
@@ -25,6 +29,14 @@ using namespace std::chrono_literals;
   } while (false)
 
 namespace {
+
+int ProcessId() {
+#if defined(_WIN32)
+  return _getpid();
+#else
+  return static_cast<int>(::getpid());
+#endif
+}
 
 class Sessions final : public SessionRepository {
  public:
@@ -117,7 +129,7 @@ const CloudReport* Of(const CloudSnapshot& snapshot, GameId id) {
 }
 
 void Jobs() {
-  const auto base = std::filesystem::temp_directory_path() / ("playden-cloud-jobs-" + std::to_string(getpid()));
+  const auto base = std::filesystem::temp_directory_path() / ("playden-cloud-jobs-" + std::to_string(ProcessId()));
   std::filesystem::remove_all(base);
   std::filesystem::create_directories(base);
   const auto at = [&](GameId id, bool check_only = false) {
@@ -273,8 +285,102 @@ void Jobs() {
 
 }  // namespace
 
+void NeedsAccountRetryAndRestart() {
+  // Service-level account confirmation, a retried failure, and status restored after Shutdown
+  // into a new CloudService. The fake runner never talks to Steam.
+  const auto base = std::filesystem::temp_directory_path() / ("playden-cloud-restart-" + std::to_string(ProcessId()));
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  const auto at = [&](GameId id) {
+    return CloudLocation{id, "/games/" + ToKey(id), (base / ToKey(id)).string(), "/bottle"};
+  };
+
+  Sessions sessions;
+  Runner runner;
+  CloudService service(runner, sessions);
+  service.SetClock([] { return std::int64_t{1'900'000'000}; });
+
+  // A first upload that needs account confirmation waits; Resolve with confirm_account applies it.
+  runner.next_check = CloudState::kNeedsAccount;
+  CHECK(service.Sync(at(SteamId(8))) > 0);
+  AwaitAt(__LINE__, service, [](const CloudSnapshot& s) {
+    auto* r = Of(s, SteamId(8));
+    return r && r->state == CloudState::kNeedsAccount;
+  });
+  {
+    std::lock_guard<std::mutex> lock(runner.mutex);
+    CHECK(runner.applies == 0);
+  }
+  CHECK(service.Resolve(at(SteamId(8)), CloudResolution::kAutomatic, true) > 0);
+  AwaitAt(__LINE__, service, [](const CloudSnapshot& s) {
+    auto* r = Of(s, SteamId(8));
+    return r && r->state == CloudState::kSynced;
+  });
+  {
+    std::lock_guard<std::mutex> lock(runner.mutex);
+    CHECK(runner.applies == 1 && runner.last_confirm && runner.last_resolution == CloudResolution::kAutomatic);
+  }
+
+  // A failed Sync can be tried again once the runner recovers. There is no automatic retry.
+  runner.next_check = CloudState::kFailed;
+  service.Sync(at(SteamId(8)));
+  AwaitAt(__LINE__, service, [](const CloudSnapshot& s) {
+    auto* r = Of(s, SteamId(8));
+    return r && r->state == CloudState::kFailed;
+  });
+  runner.next_check = CloudState::kUpToDate;
+  service.Sync(at(SteamId(8)));
+  AwaitAt(__LINE__, service, [](const CloudSnapshot& s) {
+    auto* r = Of(s, SteamId(8));
+    return r && r->state == CloudState::kUpToDate && r->last_sync == 1'900'000'000;
+  });
+
+  // Kept status, including first_overwrite and needs-account, comes back after a restart.
+  std::filesystem::create_directories(base / "11");
+  std::ofstream(base / "11/cloud-status.txt") << "version=1\nstate=needs-account\nmessage=Confirm this Steam account\n"
+                                                 "first_sync=0\nfirst_overwrite=0\nlast_sync=0\nchecked=1700000001\n"
+                                                 "local_files=1\nremote_files=0\n";
+  std::filesystem::create_directories(base / "12");
+  std::ofstream(base / "12/cloud-status.txt") << "version=1\nstate=conflict\nmessage=Would replace\nfirst_sync=0\n"
+                                                 "first_overwrite=1\nlast_sync=0\nchecked=1700000002\n"
+                                                 "local_files=1\nremote_files=1\n";
+  service.Shutdown();
+
+  Runner runner2;
+  runner2.states = {{SteamId(11), CloudState::kNeedsAccount}};
+  CloudService service2(runner2, sessions);
+  service2.SetClock([] { return std::int64_t{1'900'000'100}; });
+  service2.Restore(base.string());
+  AwaitAt(__LINE__, service2, [](const CloudSnapshot& s) {
+    auto* account = Of(s, SteamId(11));
+    auto* conflict = Of(s, SteamId(12));
+    return account && account->state == CloudState::kNeedsAccount && account->checked == 1'700'000'001 &&
+           conflict && conflict->state == CloudState::kConflict && conflict->first_overwrite &&
+           conflict->checked == 1'700'000'002;
+  });
+  // After restart the runner has no plan in memory: Resolve checks again, then applies the choice.
+  CHECK(service2.Resolve(at(SteamId(11)), CloudResolution::kAutomatic, true) > 0);
+  AwaitAt(__LINE__, service2, [](const CloudSnapshot& s) {
+    auto* r = Of(s, SteamId(11));
+    return r && r->state == CloudState::kSynced;
+  });
+  {
+    std::lock_guard<std::mutex> lock(runner2.mutex);
+    CHECK(runner2.checks == 1 && runner2.applies == 1 && runner2.last_confirm);
+  }
+
+  // Shutdown completes while a check is in progress (the runner may still finish its current call).
+  runner2.check_delay_ms = 40;
+  runner2.next_check = CloudState::kUpToDate;
+  runner2.states.clear();
+  service2.Sync(at(SteamId(12)));
+  service2.Shutdown();
+  std::filesystem::remove_all(base);
+}
+
 int main() {
   Jobs();
+  NeedsAccountRetryAndRestart();
   Sessions sessions;
   Runner runner;
   CloudService service(runner, sessions);
