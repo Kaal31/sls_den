@@ -351,6 +351,11 @@ if(BUILD_TESTING AND NOT PLAYDEN_PLATFORM_PS5)
     add_executable(library_sync_test "${CMAKE_SOURCE_DIR}/tests/library_sync_test.cpp")
     target_link_libraries(library_sync_test PRIVATE playden_library_service)
     add_test(NAME library_sync COMMAND library_sync_test)
+    # Registered for host ctest when BUILD_TESTING is on and this is not a PS5
+    # tree. Existing Windows preview workflows do not run these targets:
+    # windows-playden-offline.yml sets BUILD_TESTING=OFF, and
+    # windows-sls-integration.yml compiles a fixed sls_* list only. The macOS
+    # full-suite ctest would run them, but only on sls-manifest-integration.
     foreach(test_name library_query library_cache library_organization library_store)
         add_executable(${test_name}_test "${CMAKE_SOURCE_DIR}/tests/${test_name}_test.cpp")
         target_link_libraries(${test_name}_test PRIVATE playden_library)
