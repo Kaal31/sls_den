@@ -501,6 +501,7 @@ if(WIN32)
         "${CMAKE_SOURCE_DIR}/src/sls/steam_catalog_worker.cpp"
         "${CMAKE_SOURCE_DIR}/src/sls/native_source_fetch.cpp"
         "${CMAKE_SOURCE_DIR}/src/sls/zip_inflate.cpp"
+        "${CMAKE_SOURCE_DIR}/src/sls/steam_catalog_pager.cpp"
         "${CMAKE_SOURCE_DIR}/src/sls/steam_catalog_search.cpp")
     target_compile_features(playden-windows-online PRIVATE cxx_std_20)
     target_include_directories(playden-windows-online PRIVATE "${PLAYDEN_STB_IMAGE_INCLUDE_DIR}")

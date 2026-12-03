@@ -10,10 +10,16 @@ namespace playden::sls {
 SteamCatalogWorker::SteamCatalogWorker(std::string ca):ca_(std::move(ca)) {thread_=std::thread([this]{Run();});}
 SteamCatalogWorker::~SteamCatalogWorker(){stop_=true;if(thread_.joinable())thread_.join();}
 void SteamCatalogWorker::Search(std::string query) {
-  if(SteamStoreSearchUrl(query).empty())return;
   std::lock_guard<std::mutex> guard(mutex_);
-  queued_=std::move(query);
+  auto request=pager_.Begin(std::move(query));
+  if(!request)return;
+  queued_=std::move(request);
   ready_.reset();
+}
+void SteamCatalogWorker::LoadMore() {
+  std::lock_guard<std::mutex> guard(mutex_);
+  if(queued_)return;
+  if(auto request=pager_.RequestMore())queued_=std::move(request);
 }
 std::optional<SteamCatalogWorker::Result> SteamCatalogWorker::Poll() {
   std::lock_guard<std::mutex> guard(mutex_);
@@ -41,7 +47,7 @@ std::optional<SteamCatalogWorker::AccountResult> SteamCatalogWorker::PollAccount
 void SteamCatalogWorker::Run(){
   steam::HttpClient http(ca_);
   while(!stop_) {
-    std::optional<std::string> query;
+    std::optional<SteamCatalogPageRequest> query;
     std::optional<DiscoveryRequest> discovery;
     std::optional<std::uint64_t> account;
     {
@@ -94,18 +100,26 @@ void SteamCatalogWorker::Run(){
       continue;
     }
     if(!query){std::this_thread::sleep_for(std::chrono::milliseconds(30));continue;}
-    Result result;result.query=*query;
     steam::HttpRequest request;
-    request.url=SteamStoreSearchUrl(*query);
+    request.url=query->url;
     request.timeout_ms=10000;
     request.max_response_bytes=512*1024;
     request.headers={{"Accept","application/json"},{"User-Agent","LuaDen/1.0"}};
     auto response=http.Perform(request,stop_);
-    if(!stop_ && response.ok() && response.status_code==200){
-      std::string payload(response.body.begin(),response.body.end());
-      result.ok=ParseSteamStoreSearchResponse(payload,&result.page);
+    const bool transport_ok=!stop_ && response.ok() && response.status_code==200;
+    std::string payload;
+    if(transport_ok)payload.assign(response.body.begin(),response.body.end());
+    {
+      std::lock_guard<std::mutex> guard(mutex_);
+      if(stop_)continue;
+      const auto outcome=pager_.Complete(*query,transport_ok,payload);
+      // Stale (query changed) or a newer request already queued: publish nothing.
+      if(outcome==SteamCatalogPageOutcome::Stale || queued_)continue;
+      Result result;result.query=query->query;result.load_more=query->start!=0;
+      result.ok=outcome==SteamCatalogPageOutcome::Applied;
+      result.page=pager_.accumulated();
+      ready_=std::move(result);
     }
-    {std::lock_guard<std::mutex> guard(mutex_);if(!queued_ && !stop_)ready_=std::move(result);}
   }
 }
 }
