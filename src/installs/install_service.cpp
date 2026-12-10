@@ -161,7 +161,7 @@ bool Exists(const std::string& path) {
 // Windows CRT rename fails if the destination exists; POSIX rename replaces it.
 // The paths are the narrow names fopen wrote the temporary file under (the CRT uses the
 // ANSI code page there), so the ANSI call is the one that names the same file.
-bool ReplaceRegistryFile(const std::string& temporary, const std::string& destination) {
+bool ReplaceFile(const std::string& temporary, const std::string& destination) {
 #ifdef _WIN32
   return MoveFileExA(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
@@ -196,6 +196,26 @@ bool KeepUnreadableRegistry(const std::string& path) {
     return std::rename(path.c_str(), aside.c_str()) == 0;
   }
   return false;
+}
+
+// Writes a small saved file the way the job registry is written: into "<path>.tmp", checked and
+// flushed to the disk, then published with the replace above. A failed write, flush, close or
+// replace leaves the saved file as it was and removes the temporary file. Returns whether the new
+// content was published.
+template <typename Write>
+bool SaveFileAtomically(const std::string& path, const Write& write) {
+  const auto temporary = path + ".tmp";
+  FILE* file = std::fopen(temporary.c_str(), "w");
+  if (!file) {
+    std::remove(temporary.c_str());
+    return false;
+  }
+  bool written = write(file);
+  written = written && std::ferror(file) == 0 && FlushToDisk(file);
+  written = std::fclose(file) == 0 && written;
+  const bool published = written && ReplaceFile(temporary, path);
+  if (!published) std::remove(temporary.c_str());
+  return published;
 }
 
 // The install record is written when an install finishes, so its time is the finish time.
@@ -441,27 +461,24 @@ void InstallService::SaveRegistry() {
   mkdir(primary.c_str(), 0777);
 #endif
   const auto path = primary + "/" + kRegistry;
-  const auto temporary = path + ".tmp";
   if (!KeepUnreadableRegistry(path)) return;
-  FILE* registry = std::fopen(temporary.c_str(), "w");
-  if (!registry) return;
   // A failed save leaves the live registry as it was and removes its partial temporary file; the
   // next change saves again.
-  bool written = true;
-  const auto put = [&](int printed) { if (printed < 0) written = false; };
-  for (const auto& game : installed_)
-    put(std::fprintf(registry, "%s\t%s\t%llu\n", ToKey(game.id).c_str(), game.volume_id.c_str(),
-                     static_cast<unsigned long long>(game.install_bytes)));
-  for (const auto& job : jobs_) {
-    const bool waits = job.view.state == InstallJobState::kPaused || job.view.state == InstallJobState::kFailed;
-    put(std::fprintf(registry, "%s\t%s\t0%s\n", ToKey(job.view.id).c_str(), job.view.volume_id.c_str(), waits ? "\tpaused" : ""));
-  }
-  for (const auto& game : uninstalling_)
-    put(std::fprintf(registry, "%s\t%s\t%llu\tremoving\n", ToKey(game.id).c_str(), game.volume_id.c_str(),
-                     static_cast<unsigned long long>(game.install_bytes)));
-  written = written && std::ferror(registry) == 0 && FlushToDisk(registry);
-  written = std::fclose(registry) == 0 && written;
-  if (!written || !ReplaceRegistryFile(temporary, path)) std::remove(temporary.c_str());
+  SaveFileAtomically(path, [&](FILE* registry) {
+    bool written = true;
+    const auto put = [&](int printed) { if (printed < 0) written = false; };
+    for (const auto& game : installed_)
+      put(std::fprintf(registry, "%s\t%s\t%llu\n", ToKey(game.id).c_str(), game.volume_id.c_str(),
+                       static_cast<unsigned long long>(game.install_bytes)));
+    for (const auto& job : jobs_) {
+      const bool waits = job.view.state == InstallJobState::kPaused || job.view.state == InstallJobState::kFailed;
+      put(std::fprintf(registry, "%s\t%s\t0%s\n", ToKey(job.view.id).c_str(), job.view.volume_id.c_str(), waits ? "\tpaused" : ""));
+    }
+    for (const auto& game : uninstalling_)
+      put(std::fprintf(registry, "%s\t%s\t%llu\tremoving\n", ToKey(game.id).c_str(), game.volume_id.c_str(),
+                       static_cast<unsigned long long>(game.install_bytes)));
+    return written;
+  });
 }
 
 void InstallService::SaveDefaultVolume() {
@@ -472,15 +489,10 @@ void InstallService::SaveDefaultVolume() {
   mkdir(primary.c_str(), 0777);
 #endif
   const auto path = primary + "/" + kDefaultVolume;
-  const auto temporary = path + ".tmp";
-  FILE* file = std::fopen(temporary.c_str(), "w");
   // A full disk refuses the write; the choice still holds for this session and is saved again
   // with the registry.
-  bool saved = file && std::fprintf(file, "%s\n", default_volume_id_.c_str()) > 0;
-  if (file) saved = std::fclose(file) == 0 && saved;
-  saved = saved && std::rename(temporary.c_str(), path.c_str()) == 0;
-  if (!saved) std::remove(temporary.c_str());
-  default_volume_saved_ = saved;
+  default_volume_saved_ = SaveFileAtomically(
+      path, [&](FILE* file) { return std::fprintf(file, "%s\n", default_volume_id_.c_str()) > 0; });
 }
 
 void InstallService::SaveDismissed() {
@@ -497,12 +509,12 @@ void InstallService::SaveDismissed() {
   mkdir(primary.c_str(), 0777);
 #endif
   const auto path = primary + "/" + kDismissed;
-  const auto temporary = path + ".tmp";
-  FILE* file = std::fopen(temporary.c_str(), "w");
-  if (!file) return;
-  for (const auto& [id, finished] : dismissed_)
-    std::fprintf(file, "%s\t%lld\n", ToKey(id).c_str(), static_cast<long long>(finished));
-  if (std::fclose(file) == 0) std::rename(temporary.c_str(), path.c_str());
+  SaveFileAtomically(path, [&](FILE* file) {
+    bool written = true;
+    for (const auto& [id, finished] : dismissed_)
+      if (std::fprintf(file, "%s\t%lld\n", ToKey(id).c_str(), static_cast<long long>(finished)) < 0) written = false;
+    return written;
+  });
 }
 
 void InstallService::Dismiss(GameId id) {
