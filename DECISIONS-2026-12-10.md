@@ -32,3 +32,10 @@ Keep offsets based on rows encountered, not accepted titles. Preserve hard reque
 
 ## 016 — recovery review follow-up
 The journaled-corrupt-byte fixture describes an existing defect, not a desired integrity contract. Do not present a journal or completed status as verification of local file bytes. Keep native authorized acquisition and content verification unchanged in this task. Record the known gaps in the review notes. A narrow local preference persistence follow-up is approved for SaveDefaultVolume and SaveDismissed; do not modify acquisition, journal interpretation, entitlement or content paths. See task 024.
+
+## 023 — catalogue pagination
+1. Keep Applied with has_more=false when an otherwise valid page contains only skipped rows. The UI should preserve prior results and avoid presenting this as a network failure.
+2. Keep 20 pages/600 rows overall. A later bounded continuation policy may allow at most two consecutive advancing skipped-only pages, but only after tests distinguish unsupported rows from repeated or malformed output. Not required for initial integration.
+
+## 024 — download preferences
+Yes: do not silently replace unreadable preferences. Prefer refusing a save until the existing file is preserved or the user explicitly resets it. Keep the previous valid value when a write fails. No change to native content operations or acquisition. Submit a focused dependent follow-up if needed.
