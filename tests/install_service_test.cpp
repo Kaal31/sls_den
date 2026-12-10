@@ -14,6 +14,21 @@
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#endif
 #include "steam_id.h"
 
 using namespace playden;
@@ -765,7 +780,211 @@ void InterruptedJournalReconcilesOnRestart(const std::filesystem::path& root) {
   CHECK(std::filesystem::exists(root / "204" / ".playden-download" / "journal"));
 }
 
+#ifndef _WIN32
+// The registry save must reach the disk before it replaces the live file, so a test can fail or
+// count fsync. Defined in this executable, it takes the place of libc's for the code under test.
+std::atomic<int> g_fsync_calls{0};
+std::atomic<bool> g_fsync_fails{false};
+extern "C" int fsync(int descriptor) {
+  ++g_fsync_calls;
+  if (g_fsync_fails) { errno = EIO; return -1; }
+  return static_cast<int>(::syscall(SYS_fsync, descriptor));
+}
+#endif
+
+std::string ReadWhole(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+// Registry saves must not damage the live registry when they fail, and must not leave their
+// temporary file behind. The live file holds a line the service does not understand (so a
+// rewrite is visible: it is dropped) and a paused job (so Pause has something to save).
+constexpr const char* kSeededRegistry = "202\tinternal\t0\tpaused\n#sentinel-dropped-by-any-rewrite\n";
+
+struct SeededRegistry {
+  std::filesystem::path root;
+  std::filesystem::path registry;
+  std::filesystem::path temporary;
+  explicit SeededRegistry(const std::filesystem::path& base) : root(base) {
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    std::filesystem::create_directories(root / "202" / ".playden-download");
+    std::ofstream(root / "202" / ".playden-download" / "journal") << "#v2 441:11\n";
+    registry = root / ".playden-games";
+    temporary = root / ".playden-games.tmp";
+    std::ofstream(registry, std::ios::binary) << kSeededRegistry;
+  }
+  ~SeededRegistry() {
+    std::error_code error;
+#ifndef _WIN32
+    ::chmod(registry.c_str(), 0600);
+    for (const auto& entry : std::filesystem::directory_iterator(root, error))
+      ::chmod(entry.path().c_str(), 0600);
+#endif
+    std::filesystem::remove_all(root, error);
+  }
+};
+
+void RegistrySaveReachesDiskBeforeItReplaces(const std::filesystem::path& base) {
+  SeededRegistry seeded(base);
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, seeded.root.string());
+#ifndef _WIN32
+  g_fsync_calls = 0;
+#endif
+  service.Pause(SteamId(202));
+  const auto saved = ReadWhole(seeded.registry);
+  CHECK(saved.find("202\tinternal\t0\tpaused") == 0);
+  CHECK(saved.find("#sentinel") == std::string::npos);  // the save really replaced the file
+  CHECK(!std::filesystem::exists(seeded.temporary));
+#ifndef _WIN32
+  // The temporary file is flushed to disk before the rename can make it the live registry.
+  CHECK(g_fsync_calls >= 1);
+#endif
+}
+
+#ifndef _WIN32
+void FailedRegistryFlushKeepsTheLiveRegistry(const std::filesystem::path& base) {
+  SeededRegistry seeded(base);
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, seeded.root.string());
+  g_fsync_fails = true;
+  service.Pause(SteamId(202));
+  g_fsync_fails = false;
+  CHECK(ReadWhole(seeded.registry) == kSeededRegistry);
+  CHECK(!std::filesystem::exists(seeded.temporary));
+  // The next save, once the disk cooperates, goes through.
+  service.Pause(SteamId(202));
+  CHECK(ReadWhole(seeded.registry).find("#sentinel") == std::string::npos);
+}
+
+void FullDiskRegistrySaveKeepsTheLiveRegistry(const std::filesystem::path& base) {
+  SeededRegistry seeded(base);
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, seeded.root.string());
+  // A file-size limit refuses the write the way a full disk does.
+  struct rlimit original {};
+  CHECK(::getrlimit(RLIMIT_FSIZE, &original) == 0);
+  auto previous_handler = std::signal(SIGXFSZ, SIG_IGN);
+  struct rlimit tiny = original;
+  tiny.rlim_cur = 8;
+  CHECK(::setrlimit(RLIMIT_FSIZE, &tiny) == 0);
+  service.Pause(SteamId(202));
+  CHECK(::setrlimit(RLIMIT_FSIZE, &original) == 0);
+  std::signal(SIGXFSZ, previous_handler);
+  CHECK(ReadWhole(seeded.registry) == kSeededRegistry);
+  CHECK(!std::filesystem::exists(seeded.temporary));  // no partial temporary file left behind
+  service.Pause(SteamId(202));
+  CHECK(ReadWhole(seeded.registry).find("#sentinel") == std::string::npos);
+}
+
+void UnreadableRegistryIsSetAsideNotOverwritten(const std::filesystem::path& base) {
+  SeededRegistry seeded(base);
+  CHECK(::chmod(seeded.registry.c_str(), 0) == 0);
+  if (std::ifstream(seeded.registry)) {  // running with rights that ignore the mode: nothing to test
+    ::chmod(seeded.registry.c_str(), 0600);
+    return;
+  }
+  Sessions sessions;
+  Runner runner(sessions);
+  runner.block = true;
+  InstallService service(runner, seeded.root.string());
+  // The registry exists but could not be read, so the service starts without its games. The
+  // save this install triggers must not destroy what the file still holds.
+  service.Install(SteamId(300));
+  std::filesystem::path aside;
+  for (const auto& entry : std::filesystem::directory_iterator(seeded.root)) {
+    const auto name = entry.path().filename().string();
+    if (name.rfind(".playden-games.unreadable-", 0) == 0) aside = entry.path();
+  }
+  CHECK(!aside.empty());
+  ::chmod(aside.c_str(), 0600);
+  CHECK(ReadWhole(aside) == kSeededRegistry);
+  const auto live = ReadWhole(seeded.registry);
+  CHECK(live.find("300\tinternal\t0\n") != std::string::npos);
+  runner.block = false;
+  service.Shutdown();
+}
+#endif
+
+// A replace that fails leaves the live registry as it was and does not strand the temporary file.
+void FailedRegistryReplaceKeepsTheLiveRegistry(const std::filesystem::path& base) {
+  SeededRegistry seeded(base);
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, seeded.root.string());
+#ifdef _WIN32
+  // Another program holding the registry open without sharing refuses the replace.
+  HANDLE held = ::CreateFileA(seeded.registry.string().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+  CHECK(held != INVALID_HANDLE_VALUE);
+  service.Pause(SteamId(202));
+  ::CloseHandle(held);
+  CHECK(ReadWhole(seeded.registry) == kSeededRegistry);
+#else
+  // A directory where the registry should be makes the rename fail.
+  std::filesystem::remove(seeded.registry);
+  std::filesystem::create_directories(seeded.registry / "keep");
+  service.Pause(SteamId(202));
+  CHECK(std::filesystem::is_directory(seeded.registry / "keep"));
+#endif
+  CHECK(!std::filesystem::exists(seeded.temporary));
+}
+
+#ifdef _WIN32
+// The service names every file with the narrow (ANSI) APIs, so the replace must read the same
+// name the temporary file was written under, whatever the root's characters are.
+void RegistrySaveWorksInANonAsciiRoot(const std::filesystem::path& base) {
+  const auto wide_root = base.wstring() + L"-\u00e9\u00fc";
+  std::error_code error;
+  std::filesystem::remove_all(std::filesystem::path(wide_root), error);
+  std::filesystem::create_directories(std::filesystem::path(wide_root) / "202" / ".playden-download");
+  std::ofstream(std::filesystem::path(wide_root) / "202" / ".playden-download" / "journal") << "#v2 441:11\n";
+  int needed = ::WideCharToMultiByte(CP_ACP, 0, wide_root.c_str(), -1, nullptr, 0, nullptr, nullptr);
+  CHECK(needed > 1);
+  std::string ansi(static_cast<std::size_t>(needed), '\0');
+  ::WideCharToMultiByte(CP_ACP, 0, wide_root.c_str(), -1, ansi.data(), needed, nullptr, nullptr);
+  ansi.resize(static_cast<std::size_t>(needed) - 1);
+  {
+    // Skip where the code page cannot name these characters at all.
+    std::string probe = ansi;
+    if (probe.find('?') != std::string::npos) {
+      std::filesystem::remove_all(std::filesystem::path(wide_root), error);
+      return;
+    }
+  }
+  const auto registry = std::filesystem::path(wide_root) / ".playden-games";
+  {
+    std::ofstream out(registry, std::ios::binary);
+    out << kSeededRegistry;
+  }
+  {
+    Sessions sessions;
+    Runner runner(sessions);
+    InstallService service(runner, ansi);
+    CHECK(JobOf(service.Snapshot(), SteamId(202)));
+    service.Pause(SteamId(202));
+  }
+  CHECK(ReadWhole(registry).find("#sentinel") == std::string::npos);
+  CHECK(!std::filesystem::exists(std::filesystem::path(wide_root) / ".playden-games.tmp"));
+  std::filesystem::remove_all(std::filesystem::path(wide_root), error);
+}
+#endif
+
 int main() {
+  RegistrySaveReachesDiskBeforeItReplaces(std::filesystem::temp_directory_path() / ("playden-registry-save-" + std::to_string(::getpid())));
+  FailedRegistryReplaceKeepsTheLiveRegistry(std::filesystem::temp_directory_path() / ("playden-registry-replace-" + std::to_string(::getpid())));
+#ifndef _WIN32
+  FailedRegistryFlushKeepsTheLiveRegistry(std::filesystem::temp_directory_path() / ("playden-registry-flush-" + std::to_string(::getpid())));
+  FullDiskRegistrySaveKeepsTheLiveRegistry(std::filesystem::temp_directory_path() / ("playden-registry-full-" + std::to_string(::getpid())));
+  UnreadableRegistryIsSetAsideNotOverwritten(std::filesystem::temp_directory_path() / ("playden-registry-unreadable-" + std::to_string(::getpid())));
+#else
+  RegistrySaveWorksInANonAsciiRoot(std::filesystem::temp_directory_path() / ("playden-registry-ansi-" + std::to_string(::getpid())));
+#endif
   InterruptedJournalReconcilesOnRestart(std::filesystem::temp_directory_path() / ("playden-journal-reconcile-" + std::to_string(::getpid())));
   FolderCheckGuardsDownloadStart(std::filesystem::temp_directory_path() / ("playden-foldercheck-service-" + std::to_string(::getpid())));
   UninstallDeletesFilesWhileDownloading(std::filesystem::temp_directory_path() /

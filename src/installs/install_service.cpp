@@ -11,12 +11,15 @@
 #endif
 #include <windows.h>
 #include <direct.h>
-#include <filesystem>
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
 
 #include <algorithm>
 #include <chrono>
 #include <charconv>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <string_view>
@@ -156,14 +159,43 @@ bool Exists(const std::string& path) {
 
 // Publish the job registry without deleting the live file first.
 // Windows CRT rename fails if the destination exists; POSIX rename replaces it.
+// The paths are the narrow names fopen wrote the temporary file under (the CRT uses the
+// ANSI code page there), so the ANSI call is the one that names the same file.
 bool ReplaceRegistryFile(const std::string& temporary, const std::string& destination) {
 #ifdef _WIN32
-  return MoveFileExW(std::filesystem::u8path(temporary).c_str(),
-                     std::filesystem::u8path(destination).c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+  return MoveFileExA(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
   return std::rename(temporary.c_str(), destination.c_str()) == 0;
 #endif
+}
+
+// The registry's bytes must be on the disk before the file becomes the live registry, or a power
+// loss can leave the new name pointing at an empty file.
+bool FlushToDisk(FILE* file) {
+  if (std::fflush(file) != 0) return false;
+#ifdef _WIN32
+  return _commit(_fileno(file)) == 0;
+#else
+  return fsync(fileno(file)) == 0;
+#endif
+}
+
+// A registry that exists but could not be opened was loaded as empty. Saving over it would erase
+// the games it still lists, so it is moved aside (and kept) before the first save writes a new
+// one. False means it could not be moved: the save must leave it alone.
+bool KeepUnreadableRegistry(const std::string& path) {
+  errno = 0;
+  if (FILE* file = std::fopen(path.c_str(), "r")) {
+    std::fclose(file);
+    return true;
+  }
+  if (errno == ENOENT) return true;
+  for (int number = 1; number <= 99; ++number) {
+    const auto aside = path + ".unreadable-" + std::to_string(number);
+    if (Exists(aside)) continue;
+    return std::rename(path.c_str(), aside.c_str()) == 0;
+  }
+  return false;
 }
 
 // The install record is written when an install finishes, so its time is the finish time.
@@ -410,19 +442,26 @@ void InstallService::SaveRegistry() {
 #endif
   const auto path = primary + "/" + kRegistry;
   const auto temporary = path + ".tmp";
+  if (!KeepUnreadableRegistry(path)) return;
   FILE* registry = std::fopen(temporary.c_str(), "w");
   if (!registry) return;
+  // A failed save leaves the live registry as it was and removes its partial temporary file; the
+  // next change saves again.
+  bool written = true;
+  const auto put = [&](int printed) { if (printed < 0) written = false; };
   for (const auto& game : installed_)
-    std::fprintf(registry, "%s\t%s\t%llu\n", ToKey(game.id).c_str(), game.volume_id.c_str(),
-                 static_cast<unsigned long long>(game.install_bytes));
+    put(std::fprintf(registry, "%s\t%s\t%llu\n", ToKey(game.id).c_str(), game.volume_id.c_str(),
+                     static_cast<unsigned long long>(game.install_bytes)));
   for (const auto& job : jobs_) {
     const bool waits = job.view.state == InstallJobState::kPaused || job.view.state == InstallJobState::kFailed;
-    std::fprintf(registry, "%s\t%s\t0%s\n", ToKey(job.view.id).c_str(), job.view.volume_id.c_str(), waits ? "\tpaused" : "");
+    put(std::fprintf(registry, "%s\t%s\t0%s\n", ToKey(job.view.id).c_str(), job.view.volume_id.c_str(), waits ? "\tpaused" : ""));
   }
   for (const auto& game : uninstalling_)
-    std::fprintf(registry, "%s\t%s\t%llu\tremoving\n", ToKey(game.id).c_str(), game.volume_id.c_str(),
-                 static_cast<unsigned long long>(game.install_bytes));
-  if (std::fclose(registry) == 0) ReplaceRegistryFile(temporary, path);
+    put(std::fprintf(registry, "%s\t%s\t%llu\tremoving\n", ToKey(game.id).c_str(), game.volume_id.c_str(),
+                     static_cast<unsigned long long>(game.install_bytes)));
+  written = written && std::ferror(registry) == 0 && FlushToDisk(registry);
+  written = std::fclose(registry) == 0 && written;
+  if (!written || !ReplaceRegistryFile(temporary, path)) std::remove(temporary.c_str());
 }
 
 void InstallService::SaveDefaultVolume() {
