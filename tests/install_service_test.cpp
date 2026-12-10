@@ -50,6 +50,7 @@ class Runner final : public SessionInstallRunner {
   std::atomic<int> installs{0};
   std::atomic<int> canceled{0};
   std::atomic<int> unreachable{0};  // this many runs find Steam out of reach
+  std::string record = "{\"install_bytes\":4096}";  // what a finished install writes
   std::mutex mutex;
   std::vector<std::string> removed;
   std::vector<std::string> install_roots;
@@ -80,7 +81,7 @@ class Runner final : public SessionInstallRunner {
       std::this_thread::sleep_for(1ms);
     }
     std::filesystem::create_directories(root);
-    std::ofstream(std::filesystem::path(root) / ".playden-install.json") << "{\"install_bytes\":4096}";
+    std::ofstream(std::filesystem::path(root) / ".playden-install.json") << record;
     progress(100, 100, held);
     return {true, false, {}, 4096};
   }
@@ -673,6 +674,69 @@ void UninstallDeletesFilesWhileDownloading(const std::filesystem::path& base) {
   std::filesystem::remove_all(base);
 }
 
+
+// The install record may carry the build the install was made from; the service lists it only when the
+// record names it for that same Steam app, and an old record or a bad one just has none.
+void InstalledBuildComesFromTheRecord(const std::filesystem::path& root) {
+  std::filesystem::remove_all(root);
+  const auto record = [&](int app, const std::string& text) {
+    std::filesystem::create_directories(root / std::to_string(app));
+    std::ofstream(root / std::to_string(app) / ".playden-install.json") << text;
+  };
+  const std::string tail = ",\"install_bytes\":4096,\"files\":1,\"depots\":[{\"id\":5,\"manifest\":\"9\"}]";
+  record(100, "{\"version\":1,\"app_id\":100" + tail + ",\"build\":{\"app_id\":100,\"branch\":\"public\",\"build_id\":\"9001\"}}\n");
+  record(101, "{\"version\":1,\"app_id\":101" + tail + "}\n");  // an older install: no build
+  record(102, "{\"version\":1,\"app_id\":102" + tail + ",\"build\":{\"app_id\":999,\"branch\":\"public\",\"build_id\":\"1\"}}\n");
+  record(103, "{\"version\":1" + tail + ",\"build\":{\"app_id\":103,\"branch\":\"public\",\"build_id\":\"1\"}}\n");
+  record(104, "{\"version\":1,\"app_id\":104" + tail + ",\"build\":{\"app_id\":104,\"branch\":\"public\",\"build_id\":\"\"}}\n");
+  record(105, "{\"version\":1,\"app_id\":105" + tail + ",\"build\":{\"app_id\":105,\"branch\":\"beta\",\"build_id\":\"77\"}}\n");
+  std::ofstream(root / ".playden-games") << "100\n101\n102\n103\n104\n105\n";
+  Sessions sessions;
+  Runner runner(sessions);
+  {
+    InstallService service(runner, root.string());
+    const auto snapshot = service.Snapshot();
+    CHECK(snapshot.installed.size() == 6);
+    for (const auto& game : snapshot.installed) {
+      CHECK(game.install_bytes == 4096 && game.available);  // the old reader's data is unchanged
+      const auto app = *game.id.steam_app();
+      if (app == 100) CHECK(game.build && game.build->app_id == 100 && game.build->branch == "public" && game.build->build_id == "9001");
+      else if (app == 105) CHECK(game.build && game.build->branch == "beta" && game.build->build_id == "77");
+      else CHECK(!game.build);
+    }
+  }
+  // A finished install shows the build it recorded, and the record keeps it across a restart; one that records
+  // none (or another app's) has none.
+  runner.record = "{\"version\":1,\"app_id\":70,\"install_bytes\":4096,\"build\":{\"app_id\":70,\"branch\":\"public\",\"build_id\":\"123\"}}\n";
+  {
+    InstallService service(runner, root.string());
+    service.Install(SteamId(70));
+    AwaitAt(__LINE__, service, [](const InstallSnapshot& s) { return Installed(s, SteamId(70)); });
+    runner.record = "{\"install_bytes\":4096}";  // the runner is idle between installs: no race on the text
+    service.Install(SteamId(71));
+    AwaitAt(__LINE__, service, [](const InstallSnapshot& s) { return Installed(s, SteamId(71)); });
+    runner.record = "{\"version\":1,\"app_id\":72,\"install_bytes\":4096,\"build\":{\"app_id\":73,\"branch\":\"public\",\"build_id\":\"5\"}}\n";
+    service.Install(SteamId(72));
+    AwaitAt(__LINE__, service, [](const InstallSnapshot& s) { return Installed(s, SteamId(72)); });
+    for (const auto& game : service.Snapshot().installed) {
+      const auto app = *game.id.steam_app();
+      if (app == 70) CHECK(game.build && game.build->build_id == "123" && game.install_bytes == 4096);
+      if (app == 71 || app == 72) CHECK(!game.build);
+    }
+  }
+  // The registry file is rewritten by hand (its own replacement is not under test, and on Windows the
+  // service's repeated saves are a separate known problem): what is checked is the record on disk.
+  std::ofstream(root / ".playden-games", std::ios::trunc) << "70\n";
+  {
+    InstallService restarted(runner, root.string());
+    bool seen = false;
+    for (const auto& game : restarted.Snapshot().installed)
+      if (*game.id.steam_app() == 70) { seen = true; CHECK(game.build && game.build->build_id == "123"); }
+    CHECK(seen);
+  }
+  std::filesystem::remove_all(root);
+}
+
 int main() {
   FolderCheckGuardsDownloadStart(std::filesystem::temp_directory_path() / ("playden-foldercheck-service-" + std::to_string(::getpid())));
   UninstallDeletesFilesWhileDownloading(std::filesystem::temp_directory_path() /
@@ -685,6 +749,7 @@ int main() {
   LateCancelKeepsTheInstall(std::filesystem::temp_directory_path() / ("playden-late-cancel-service-" + std::to_string(::getpid())));
   SignInEndsSteamWait(std::filesystem::temp_directory_path() / ("playden-signin-wait-service-" + std::to_string(::getpid())));
   CompletedDownloadsList(std::filesystem::temp_directory_path() / ("playden-completed-service-" + std::to_string(::getpid())));
+  InstalledBuildComesFromTheRecord(std::filesystem::temp_directory_path() / ("playden-build-record-service-" + std::to_string(::getpid())));
   const auto requests = ParseInstallRequests("uninstall 439490\n439490\ncancel 108600\n108600\n");
   CHECK(requests.size() == 4);
   CHECK(requests[0].action == InstallRequest::Action::kUninstall && requests[0].app == 439490);

@@ -14,6 +14,15 @@ AppDetails DetailsFromAppInfo(std::uint32_t id, const std::string& buffer,
     return details;
   }
   details.available = true;
+  // The public branch's build id, exactly as the app info lists it; 0 means Steam gave none.
+  for (const auto& branch : app->branches) {
+    if (branch.first != "public") continue;
+    if (branch.second == 0) {
+      details.latest_build.reset();  // an unusable entry is unknown even if another one is listed
+      break;
+    }
+    details.latest_build = BranchBuild{branch.first, std::to_string(branch.second)};
+  }
   std::vector<DepotInfo> depots;
   std::string reason;
   const std::set<std::uint32_t> owned{id};

@@ -31,7 +31,7 @@ enum class VersionReason {
   kInvalidIdentity,      // an observation has app_id 0 or an empty/invalid branch name
   kAppMismatch,          // the observations are for different apps
   kBranchMismatch,       // the observations are for different branches
-  kInstalledUnavailable, // no installed build identity is recorded (today: always)
+  kInstalledUnavailable, // no installed build identity is recorded for this install
   kLatestUnavailable,    // no current build identity for the branch is available
   kInstalledStale,       // installed observation is older than the caller trusts
   kLatestStale,          // latest observation is older than the caller trusts

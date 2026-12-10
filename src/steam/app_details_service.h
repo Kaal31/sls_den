@@ -26,6 +26,13 @@ struct LaunchOption {
   std::string description;
 };
 
+// The latest build Steam lists for one branch of a game: `branch` as Steam names it and `build_id`
+// as an opaque decimal string. Read-only; see docs/game-version-observation.md.
+struct BranchBuild {
+  std::string branch;
+  std::string build_id;
+};
+
 // What a game's Steam app info says about installing it on this console.
 struct AppDetails {
   GameId id;
@@ -39,6 +46,11 @@ struct AppDetails {
   // No option was for the public branch, so `launches` are every branch's: Steam doesn't say
   // which program starts the game.
   bool launches_any_branch = false;
+  // The public branch's build id from the same app info (AppInfo::branches), absent when `available`
+  // is false or Steam lists no usable (non-zero) build id for "public". It is as fresh as the rest of
+  // these details: the service keeps them for the account generation, `account_generation` says which.
+  // Absent means unknown. Never a basis for choosing depots or manifests.
+  std::optional<BranchBuild> latest_build;
 };
 
 // Runs on the service worker; may block on the network.

@@ -198,6 +198,19 @@ InstallRunner::Result SteamInstallRunner::InstallApp(const StoredSession& sessio
     // Never log URLs, source text, keys or account identity.
     log("source_metadata", metadata.status.c_str(), "Steam depot authorization and manifest IDs retained");
   }
+  // The install record may name the build, only when Steam's own plan chose every depot (no source or
+  // provider metadata touched the plan) and the same app info lists a non-zero public build. This reads
+  // facts already parsed above; it changes nothing about what is downloaded.
+  if (metadata.status == "disabled") {
+    for (const auto& branch : app->branches) {
+      if (branch.first != "public") continue;
+      if (branch.second == 0) {
+        target.build.reset();
+        break;
+      }
+      target.build = installs::InstalledBuild{id, branch.first, std::to_string(branch.second)};
+    }
+  }
   std::string selected_ids;
   for (const auto& depot : target.depots) selected_ids += (selected_ids.empty() ? "" : " ") + std::to_string(depot.id);
   log("depots", "selected", selected_ids.c_str());

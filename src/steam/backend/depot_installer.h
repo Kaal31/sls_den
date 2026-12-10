@@ -4,6 +4,7 @@
 #include "steam/backend/app_info.h"
 #include "steam/backend/cdn_client.h"
 #include "steam/backend/cm_client.h"
+#include "installs/installed_build.h"
 #include "steam/backend/depot_manifest.h"
 #include "steam/session_store.h"
 
@@ -36,6 +37,11 @@ struct InstallTarget {
   GameId game;
   std::string install_root;          // absolute directory owned by this install
   std::vector<DepotInfo> depots;     // selected depots, in Steam's listing (mounting) order
+  // The build the selected depots belong to, when Steam's own plan chose them (same app info, public
+  // branch). Only recorded in the install record: it changes nothing about what is downloaded. The
+  // installer writes it only for a Steam game whose depots were all installed (none skipped), and
+  // only when it is valid and names `app_id`. Unset: the record has no build.
+  std::optional<installs::InstalledBuild> build;
 };
 
 struct InstallProgress {

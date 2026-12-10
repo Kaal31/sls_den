@@ -68,6 +68,7 @@ add_library(playden_steam_core STATIC
     "${CMAKE_SOURCE_DIR}/src/steam/app_details_service.cpp"
     "${CMAKE_SOURCE_DIR}/src/steam/store_details_service.cpp"
     "${CMAKE_SOURCE_DIR}/src/installs/install_service.cpp"
+    "${CMAKE_SOURCE_DIR}/src/installs/installed_build.cpp"
     ${playden_install_volumes_source}
     "${CMAKE_SOURCE_DIR}/src/steam/cloud_service.cpp")
 target_include_directories(playden_steam_core PUBLIC "${CMAKE_SOURCE_DIR}/src")

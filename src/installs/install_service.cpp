@@ -171,6 +171,13 @@ std::uint64_t RecordedBytes(const std::string& record_path) {
   return value;
 }
 
+// The build the record names, for a Steam game only; absent otherwise (see installs/installed_build.h).
+std::optional<InstalledBuild> RecordedBuild(const GameId& id, const std::string& record_path) {
+  const auto app = id.steam_app();
+  if (!app) return std::nullopt;
+  return ReadInstalledBuild(record_path, *app);
+}
+
 // Volume ids are short identifiers written into the registry; anything else is refused.
 bool ValidVolumeId(std::string_view id) {
   if (id.empty() || id.size() > 32) return false;
@@ -336,7 +343,7 @@ void InstallService::Scan() {
     const auto root = RootOn(entry.volume_id, entry.id);
     if (Exists(root + "/" + kRecord)) {
       installed_.push_back({entry.id, RecordedBytes(root + "/" + kRecord), root, entry.volume_id, true,
-                            RecordTime(root + "/" + kRecord)});
+                            RecordTime(root + "/" + kRecord), RecordedBuild(entry.id, root + "/" + kRecord)});
     } else if ((Exists(root + "/" + kJournal) || entry.queued) && jobs_.size() < kMaxJobs) {
       // A job that failed or waited before writing anything (no journal yet) stays in
       // Downloads too, so a failure while Steam connects doesn't lose the queued game. A job that
@@ -636,7 +643,8 @@ bool InstallService::Adopt(GameId id, const std::string& volume_id, std::uint64_
     return false;
   const auto root = RootOn(volume_id, id);
   if (!Exists(root + "/" + kRecord)) return false;
-  installed_.push_back({id, install_bytes, root, volume_id, true, RecordTime(root + "/" + kRecord)});
+  installed_.push_back({id, install_bytes, root, volume_id, true, RecordTime(root + "/" + kRecord),
+                        RecordedBuild(id, root + "/" + kRecord)});
   std::sort(installed_.begin(), installed_.end(),
             [](const InstalledGame& left, const InstalledGame& right) { return left.id < right.id; });
   Publish();
@@ -852,7 +860,8 @@ void InstallService::Run() {
         const auto volume_id = job->view.volume_id;
         jobs_.erase(std::remove_if(jobs_.begin(), jobs_.end(), [&](const Job& entry) { return entry.view.id == *next; }),
                     jobs_.end());
-        installed_.push_back({*next, result.install_bytes, next_root, volume_id, true, WallNow()});
+        installed_.push_back({*next, result.install_bytes, next_root, volume_id, true, WallNow(),
+                              RecordedBuild(*next, next_root + "/" + kRecord)});
       } else if (job && job->cancel_requested) {
         jobs_.erase(std::remove_if(jobs_.begin(), jobs_.end(), [&](const Job& entry) { return entry.view.id == *next; }),
                     jobs_.end());
