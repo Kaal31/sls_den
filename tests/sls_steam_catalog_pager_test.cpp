@@ -82,5 +82,26 @@ int main() {
     SteamCatalogPager p; auto r=p.Begin("nothing");
     assert(p.Complete(*r,false,"")==SteamCatalogPageOutcome::Failed && !p.RequestMore());
   }
+
+  {  // skipped-only page: offsets follow rows encountered, but a page with no accepted title stops paging
+    // (decision 2026-12-10). Titles made only of invisible characters (&#160;, &#x200B;) are now skipped by PR #2.
+    SteamCatalogPager p; auto r=p.Begin("skip");
+    assert(p.Complete(*r,true,body(1,30))==SteamCatalogPageOutcome::Applied);
+    auto m=p.RequestMore(); assert(m && m->start==30);
+    std::string skipped;
+    for(unsigned i=0;i<15;++i)skipped+="<a data-ds-appid=\\\""+std::to_string(100+i)+"\\\"><span class=\\\"title\\\">&#160;</span></a>";
+    for(unsigned i=0;i<10;++i)skipped+="<a data-ds-appid=\\\""+std::to_string(200+i)+"\\\"><span class=\\\"title\\\">&#x200B;&#x2060;</span></a>";
+    for(unsigned i=0;i<5;++i)skipped+=row(1+i); // duplicates of page 1
+    assert(p.Complete(*m,true,"{\"total_count\":1000000,\"results_html\":\""+skipped+"\"}")==SteamCatalogPageOutcome::Applied);
+    assert(p.accumulated().titles.size()==30);            // nothing added, prior results kept
+    assert(p.accumulated().next_start==60);               // advanced by 30 rows encountered, not accepted titles
+    assert(!p.accumulated().has_more && !p.RequestMore()); // bounded stop although total_count says more exist
+    assert(p.pages_loaded()==2 && p.consecutive_failures()==0);
+    std::puts("skipped-only page: offset advanced 30 -> 60 by rows encountered; paging stopped, later results hidden");
+    // stale requests still lose to a new query after such a stop
+    auto b=p.Begin("fresh");
+    assert(p.Complete(*m,true,body(61,30))==SteamCatalogPageOutcome::Stale && p.accumulated().titles.empty());
+    assert(p.Complete(*b,true,body(1,30))==SteamCatalogPageOutcome::Applied);
+  }
   std::puts("ok");
 }
