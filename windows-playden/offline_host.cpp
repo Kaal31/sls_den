@@ -403,7 +403,13 @@ setManifestid(620, "123456789")
      using namespace playden::homebrew;
      Simulation reader(options.fixtures,{},ModelMode::Live);
      reader.SetSlsSourcePreferencePath(added_test_dir/"sources.ini");
-     reader.action("route:library");
+     // Live mode deliberately rejects synthetic route: commands. Navigate as a
+     // player would instead, and verify the route before testing the snapshot.
+     if(!reader.action("click-row:startup-skip") ||
+        !reader.action("click-row:home-library") ||
+        reader.state().navigation.route!=Route::Library){
+       StartupError("Unable to enter live library for registration projection fixture");return 8;
+     }
      const auto id=playden::GameId::Steam(620);
      auto shows=[&](const std::string& status) {
        const auto& rows=reader.view().rows;
