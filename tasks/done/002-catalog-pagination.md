@@ -47,3 +47,9 @@ New fixtures cover: offsets and next_start, total/has_more, count/start bounds, 
 ### Remaining worker/UI integration (separate follow-up, deliberately not done)
 - `steam_catalog_worker.cpp` still fetches only the first page via `SteamStoreSearchUrl(query)`; it needs to carry `start`, call `ParseSteamStoreSearchPage`, and merge with `AppendSteamCatalogPage`.
 - Simulation/UI has no "load more" control or page state yet.
+
+### Senior review follow-up (2026-12-10)
+- Review commit `f8df0de` pushed to `task/002-catalog-pagination` (not merged, no force-push). Public API unchanged; PR #7 pager/search tests pass on top of it (local merge only).
+- Fixed: numeric references for invisible characters (`&#160;`, `&#x200B;`, `&#xFEFF;`, ...) produced blank-looking titles while `&nbsp;` was dropped; leading/trailing Unicode whitespace/format characters are now trimmed and titles with no visible character are rejected. Numeric C1 control references (U+0080..U+009F) now stay literal, as the header contract says.
+- Flagged, not changed: the page loop now stops after `count` `data-ds-appid` markers (including skipped bundle/malformed/duplicate rows) instead of 100 accepted titles as before this PR; a page of only skipped rows ends paging (documented design). Needs a decision.
+- Tests: g++ plain, ASan/UBSan/LSan, TSan, truncation/mutation fuzz loop, mingw-w64 static under Wine all pass. Comment: https://github.com/Kaal31/sls_den/pull/2#issuecomment-7586280089
