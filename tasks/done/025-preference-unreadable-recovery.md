@@ -1,0 +1,16 @@
+# 025: Preserve unreadable local download preferences
+Base branch: task/024-local-download-preference-persistence
+
+Follow up on task 024 in its dependent PR #17. Narrowly preserve an existing unreadable default-volume or dismissed-download preference before any replacement, or fail closed without overwriting it. Use existing native local persistence helpers. Synthetic preference fixtures only; no content operations, acquisition, authorization, manifest, installer journal or shared UI changes. Report exact tests and limitations. Do not independently merge or edit workflows.
+
+## Result
+Implemented in `cf76a82` on `task/025-preference-unreadable-recovery`. Dependent PR: https://github.com/Kaal31/sls_den/pull/19, base `task/024-local-download-preference-persistence` (PR #17 head `998d257`).
+
+- `SaveDefaultVolume` and `SaveDismissed` now move an existing file that cannot be opened aside as `<file>.unreadable-N` (first free N up to 99; never removed or overwritten) before the first write, the same way `SaveRegistry` does. If the move fails nothing is written: the file is untouched, no `.tmp` is left, `Snapshot().default_volume_saved` is false, and the next save tries again. The registry uses the same helper (`KeepUnreadableFile`) with unchanged behavior.
+- A file that could not be opened at load time is also kept aside by the next save even if it opens by then (its content was never seen).
+- "Unreadable" = `fopen(path, "r")` fails with anything but ENOENT. A readable file with content the loader does not understand is not unreadable and is replaced by the next save as before (same as the registry). A directory at the path opens on POSIX, so it is not set aside; the blocked-replace behavior from task 024 is unchanged.
+- Files changed: `src/installs/install_service.cpp`, `src/installs/install_service.h` (two private flags), `tests/install_service_test.cpp`. Nothing else is touched.
+- Tests (synthetic files only; all failed before the fix): POSIX mode-0 files kept aside byte for byte, second aside does not overwrite the first, unreadable-at-start but readable-later, unmovable (read-only folder) refuses the save and then succeeds once writable; Windows files held open without sharing refuse the save and are kept on the next one; malformed but readable content is replaced with no aside.
+- Results: g++ 14 plain and ASan/UBSan pass. mingw-w64 static under Wine 10: the new and the task-024 preference tests pass. The full `install_service_test` still stops at the known pre-existing Wine failures (`WaitingJobsDontBlockTheQueue`, the `runner.removed` path checks, a read-only-folder check Wine does not enforce, `RootFor` path separators); a non-fatal comparison run shows the base branch fails identically and nothing new fails. Not run on real Windows; no CMake or CI run.
+- Limitations: an I/O error midway through reading an opened file is not detected; a default-volume file naming an unmounted volume is readable, so it is not set aside; at most 99 asides per file; no user-facing reset or restore of asides; the POSIX tests are skipped for a user whose rights ignore file modes (root).
+- Open questions: (1) should a user-visible message or reset action for set-aside preferences follow (shared UI is out of scope here)? (2) should the registry also remember "unreadable at load" as these two preferences now do?
