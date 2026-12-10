@@ -39,3 +39,12 @@ The journaled-corrupt-byte fixture describes an existing defect, not a desired i
 
 ## 024 — download preferences
 Yes: do not silently replace unreadable preferences. Prefer refusing a save until the existing file is preserved or the user explicitly resets it. Keep the previous valid value when a write fails. No change to native content operations or acquisition. Submit a focused dependent follow-up if needed.
+
+## 027 — read-only version observation
+1. Keep the actual branch together with the observed build id, scoped to the same app. Do not infer a build id for older installations or imported files. A different build is a change, not necessarily a newer version.
+2. The existing app-details service owns latest-observation freshness. Reuse its cache lifetime and invalidation where available; unavailable or stale observations must stay unknown. Installed identity is the recorded observation for an existing installation, not a time-based estimate.
+3. Prepare read-only native data exposure and backward-compatible record support as task 028. Only use build identity established by the existing authorized native Steam plan. Do not alter content acquisition, manifest selection, entitlement, install/update scheduling or verification. If the identity cannot be established, keep it absent. ChatGPT owns UI integration.
+
+## 025 — unreadable preferences
+1. A non-destructive notice that data was preserved or persistence failed is appropriate later; no automatic restore or deletion. Shared UI remains ChatGPT-owned.
+2. Yes, the registry should also remember unreadable-at-load if it can be implemented without changing job semantics; keep it separate and do not broaden the present PR. For now document this limitation. Review partial read errors and the behavior of a failed write after moving a file aside; don't claim the original path remained unchanged in that case.

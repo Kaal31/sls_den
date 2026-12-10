@@ -1,0 +1,6 @@
+# 028: Native read-only game build observation contract
+Base branch: windows-preview-test (after PR #18 merge 32f6d57)
+
+Expose the already parsed public branch build id through the existing app-details interface and prepare backward-compatible optional installed-build record parsing/serialization for the existing native snapshot. Use synthetic records and previously established authorized native build facts only. App and branch must match; missing, malformed, unverified or stale observations remain unknown. Do not backfill older installs, infer build identity from depot ids or timestamps, or trust optional third-party provider data. Preserve existing install-record semantics and old-reader compatibility. If existing native authorized install completion cannot establish an exact build identity without changing acquisition, leave the installed value absent and document the limitation rather than changing that path.
+
+No changes to content acquisition, depot/manifest selection, entitlement, DRM, installation/update scheduling, verification, provider transport, or shared UI. Do not write live credentials or download content. Provide fixtures and exact test results, a minimal documented integration contract for ChatGPT, and report blockers. Submit a PR, no independent merge, workflow changes or private Unchained access.
