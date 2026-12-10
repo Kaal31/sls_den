@@ -1110,11 +1110,218 @@ void FailedPreferenceFlushKeepsTheSavedFiles(const std::filesystem::path& base) 
 }
 #endif
 
+// An unreadable preference file (it exists, but cannot be opened) is not a missing one: the
+// service starts with the default choice, and replacing the file would destroy what it still
+// holds. Before the first save the file is moved aside as "<file>.unreadable-N" and kept; if it
+// cannot be moved, nothing is written and the save is refused (the choice lasts for the session,
+// and Snapshot reports a default volume that is not saved). A readable file with content the
+// loader does not understand is not unreadable; the next save replaces it, as before.
+namespace {
+std::vector<std::filesystem::path> AsidesOf(const std::filesystem::path& file) {
+  std::vector<std::filesystem::path> found;
+  const auto prefix = file.filename().string() + ".unreadable-";
+  for (const auto& entry : std::filesystem::directory_iterator(file.parent_path()))
+    if (entry.path().filename().string().rfind(prefix, 0) == 0) found.push_back(entry.path());
+  std::sort(found.begin(), found.end());
+  return found;
+}
+constexpr const char* kSyntheticDefault = "m2\n";
+constexpr const char* kSyntheticDismissed = "70\t1\n#synthetic-sentinel\n";
+void SeedPreferences(const PreferenceRoot& files) {
+  std::ofstream(files.DefaultVolume(), std::ios::binary) << kSyntheticDefault;
+  std::ofstream(files.Dismissed(), std::ios::binary) << kSyntheticDismissed;
+}
+}  // namespace
+
+#ifndef _WIN32
+// A mode of 0 makes a file unreadable for an ordinary user; where the rights ignore the mode there
+// is nothing to test.
+bool MakeUnreadable(const std::filesystem::path& path) {
+  ::chmod(path.c_str(), 0);
+  if (std::ifstream(path)) {
+    ::chmod(path.c_str(), 0600);
+    return false;
+  }
+  return true;
+}
+
+void UnreadablePreferencesAreSetAsideNotOverwritten(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  SeedPreferences(files);
+  if (!MakeUnreadable(files.DefaultVolume()) || !MakeUnreadable(files.Dismissed())) return;
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  // The unreadable files were loaded as no choice and no dismissals.
+  CHECK(service.Snapshot().default_volume_id == "internal");
+  service.SetDefaultVolume("usb1");
+  service.DismissCompleted(SteamId(71));
+  CHECK(service.Snapshot().default_volume_saved);
+  auto default_asides = AsidesOf(files.DefaultVolume());
+  auto dismissed_asides = AsidesOf(files.Dismissed());
+  CHECK(default_asides.size() == 1 && dismissed_asides.size() == 1);
+  CHECK(default_asides[0].filename() == ".playden-default-volume.unreadable-1");
+  CHECK(dismissed_asides[0].filename() == ".playden-downloads-dismissed.unreadable-1");
+  ::chmod(default_asides[0].c_str(), 0600);
+  ::chmod(dismissed_asides[0].c_str(), 0600);
+  CHECK(ReadWhole(default_asides[0]) == kSyntheticDefault);
+  CHECK(ReadWhole(dismissed_asides[0]) == kSyntheticDismissed);
+  CHECK(ReadWhole(files.DefaultVolume()).find("usb1") == 0);
+  CHECK(ReadWhole(files.Dismissed()).find("71\t") == 0);
+  CHECK(!std::filesystem::exists(files.DefaultVolume().string() + ".tmp"));
+  CHECK(!std::filesystem::exists(files.Dismissed().string() + ".tmp"));
+
+  // A second unreadable file does not take the first one's place.
+  CHECK(MakeUnreadable(files.DefaultVolume()) && MakeUnreadable(files.Dismissed()));
+  service.SetDefaultVolume("m2");
+  service.DismissCompleted(SteamId(70));
+  CHECK(service.Snapshot().default_volume_saved);
+  default_asides = AsidesOf(files.DefaultVolume());
+  dismissed_asides = AsidesOf(files.Dismissed());
+  CHECK(default_asides.size() == 2 && dismissed_asides.size() == 2);
+  ::chmod(default_asides[1].c_str(), 0600);
+  CHECK(ReadWhole(default_asides[0]) == kSyntheticDefault);
+  CHECK(ReadWhole(default_asides[1]).find("usb1") == 0);
+  CHECK(ReadWhole(files.DefaultVolume()).find("m2") == 0);
+  CHECK(ReadWhole(files.Dismissed()).find("70\t") != std::string::npos);
+}
+
+// A file that could not be read at start-up was never loaded, so it is kept aside by the next
+// save even if it can be opened again by then (the new file would otherwise replace content the
+// service never saw).
+void PreferenceUnreadableAtStartIsKeptEvenIfReadableLater(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  SeedPreferences(files);
+  if (!MakeUnreadable(files.DefaultVolume()) || !MakeUnreadable(files.Dismissed())) return;
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  ::chmod(files.DefaultVolume().c_str(), 0600);
+  ::chmod(files.Dismissed().c_str(), 0600);
+  service.SetDefaultVolume("usb1");
+  service.DismissCompleted(SteamId(71));
+  CHECK(service.Snapshot().default_volume_saved);
+  const auto default_asides = AsidesOf(files.DefaultVolume());
+  const auto dismissed_asides = AsidesOf(files.Dismissed());
+  CHECK(default_asides.size() == 1 && dismissed_asides.size() == 1);
+  CHECK(ReadWhole(default_asides[0]) == kSyntheticDefault);
+  CHECK(ReadWhole(dismissed_asides[0]) == kSyntheticDismissed);
+  CHECK(ReadWhole(files.DefaultVolume()).find("usb1") == 0);
+  // It is kept once: a later save replaces the new file without another aside.
+  service.SetDefaultVolume("m2");
+  service.DismissCompleted(SteamId(70));
+  CHECK(AsidesOf(files.DefaultVolume()).size() == 1 && AsidesOf(files.Dismissed()).size() == 1);
+  CHECK(ReadWhole(files.DefaultVolume()).find("m2") == 0);
+}
+
+// If the unreadable file cannot be moved aside, the save is refused and the file is left as it
+// was: no new file replaces it, no temporary file is left, and no aside appears.
+void UnmovableUnreadablePreferencesRefuseTheSave(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  SeedPreferences(files);
+  if (!MakeUnreadable(files.DefaultVolume()) || !MakeUnreadable(files.Dismissed())) return;
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  // A folder that cannot be changed refuses the move (and the temporary file).
+  CHECK(::chmod(files.primary.c_str(), 0500) == 0);
+  service.SetDefaultVolume("usb1");
+  service.DismissCompleted(SteamId(70));
+  const auto refused = service.Snapshot();
+  CHECK(::chmod(files.primary.c_str(), 0700) == 0);
+  CHECK(!refused.default_volume_saved);
+  CHECK(refused.default_volume_id == "usb1");  // the choice still holds for this session
+  CHECK(AsidesOf(files.DefaultVolume()).empty() && AsidesOf(files.Dismissed()).empty());
+  CHECK(!std::filesystem::exists(files.DefaultVolume().string() + ".tmp"));
+  CHECK(!std::filesystem::exists(files.Dismissed().string() + ".tmp"));
+  ::chmod(files.DefaultVolume().c_str(), 0600);
+  ::chmod(files.Dismissed().c_str(), 0600);
+  CHECK(ReadWhole(files.DefaultVolume()) == kSyntheticDefault);
+  CHECK(ReadWhole(files.Dismissed()) == kSyntheticDismissed);
+
+  // With the folder writable again the next save keeps the file aside and goes through.
+  CHECK(MakeUnreadable(files.DefaultVolume()) && MakeUnreadable(files.Dismissed()));
+  service.SetDefaultVolume("m2");
+  service.DismissCompleted(SteamId(70));
+  CHECK(service.Snapshot().default_volume_saved);
+  const auto default_asides = AsidesOf(files.DefaultVolume());
+  const auto dismissed_asides = AsidesOf(files.Dismissed());
+  CHECK(default_asides.size() == 1 && dismissed_asides.size() == 1);
+  ::chmod(default_asides[0].c_str(), 0600);
+  ::chmod(dismissed_asides[0].c_str(), 0600);
+  CHECK(ReadWhole(default_asides[0]) == kSyntheticDefault);
+  CHECK(ReadWhole(dismissed_asides[0]) == kSyntheticDismissed);
+  CHECK(ReadWhole(files.DefaultVolume()).find("m2") == 0);
+}
+#else
+// Another program holding a preference file open without sharing makes it unreadable and
+// unmovable: the save is refused and the file is untouched; once it is released, the next save
+// keeps it aside and goes through.
+void UnreadablePreferencesAreKeptOrRefuseTheSave(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  SeedPreferences(files);
+  const auto hold = [](const std::filesystem::path& path) {
+    return ::CreateFileA(path.string().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  };
+  HANDLE held_default = hold(files.DefaultVolume());
+  HANDLE held_dismissed = hold(files.Dismissed());
+  CHECK(held_default != INVALID_HANDLE_VALUE && held_dismissed != INVALID_HANDLE_VALUE);
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  service.SetDefaultVolume("usb1");
+  service.DismissCompleted(SteamId(70));
+  CHECK(!service.Snapshot().default_volume_saved);
+  CHECK(AsidesOf(files.DefaultVolume()).empty() && AsidesOf(files.Dismissed()).empty());
+  CHECK(!std::filesystem::exists(files.DefaultVolume().string() + ".tmp"));
+  CHECK(!std::filesystem::exists(files.Dismissed().string() + ".tmp"));
+  ::CloseHandle(held_default);
+  ::CloseHandle(held_dismissed);
+  CHECK(ReadWhole(files.DefaultVolume()) == kSyntheticDefault);
+  CHECK(ReadWhole(files.Dismissed()) == kSyntheticDismissed);
+  service.SetDefaultVolume("m2");
+  service.DismissCompleted(SteamId(70));
+  CHECK(service.Snapshot().default_volume_saved);
+  const auto default_asides = AsidesOf(files.DefaultVolume());
+  const auto dismissed_asides = AsidesOf(files.Dismissed());
+  CHECK(default_asides.size() == 1 && dismissed_asides.size() == 1);
+  CHECK(ReadWhole(default_asides[0]) == kSyntheticDefault);
+  CHECK(ReadWhole(dismissed_asides[0]) == kSyntheticDismissed);
+  CHECK(ReadWhole(files.DefaultVolume()).find("m2") == 0);
+  CHECK(ReadWhole(files.Dismissed()).find("70\t") == 0);
+}
+#endif
+
+// A file that opens is read; content the loader does not understand is not "unreadable", so the
+// next save replaces it as before and no aside is made.
+void MalformedButReadablePreferencesAreReplaced(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  std::ofstream(files.DefaultVolume(), std::ios::binary) << "not a volume id \x01\x02\n";
+  std::ofstream(files.Dismissed(), std::ios::binary) << "garbage\nxx\tyy\n";
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  service.SetDefaultVolume("usb1");
+  service.DismissCompleted(SteamId(70));
+  CHECK(service.Snapshot().default_volume_saved);
+  CHECK(AsidesOf(files.DefaultVolume()).empty() && AsidesOf(files.Dismissed()).empty());
+  CHECK(ReadWhole(files.DefaultVolume()).find("usb1") == 0);
+  CHECK(ReadWhole(files.Dismissed()).find("70\t") == 0);
+}
+
 int main() {
   RepeatedPreferenceSavesReplaceTheSavedFile(std::filesystem::temp_directory_path() / ("playden-preference-repeat-" + std::to_string(::getpid())));
   FailedPreferenceReplaceKeepsTheSavedFiles(std::filesystem::temp_directory_path() / ("playden-preference-replace-" + std::to_string(::getpid())));
 #ifndef _WIN32
   FailedPreferenceFlushKeepsTheSavedFiles(std::filesystem::temp_directory_path() / ("playden-preference-flush-" + std::to_string(::getpid())));
+#endif
+  MalformedButReadablePreferencesAreReplaced(std::filesystem::temp_directory_path() / ("playden-preference-malformed-" + std::to_string(::getpid())));
+#ifndef _WIN32
+  UnreadablePreferencesAreSetAsideNotOverwritten(std::filesystem::temp_directory_path() / ("playden-preference-unreadable-" + std::to_string(::getpid())));
+  PreferenceUnreadableAtStartIsKeptEvenIfReadableLater(std::filesystem::temp_directory_path() / ("playden-preference-later-" + std::to_string(::getpid())));
+  UnmovableUnreadablePreferencesRefuseTheSave(std::filesystem::temp_directory_path() / ("playden-preference-unmovable-" + std::to_string(::getpid())));
+#else
+  UnreadablePreferencesAreKeptOrRefuseTheSave(std::filesystem::temp_directory_path() / ("playden-preference-held-" + std::to_string(::getpid())));
 #endif
   RegistrySaveReachesDiskBeforeItReplaces(std::filesystem::temp_directory_path() / ("playden-registry-save-" + std::to_string(::getpid())));
   FailedRegistryReplaceKeepsTheLiveRegistry(std::filesystem::temp_directory_path() / ("playden-registry-replace-" + std::to_string(::getpid())));
