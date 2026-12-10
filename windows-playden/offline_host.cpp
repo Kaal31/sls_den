@@ -397,6 +397,38 @@ setManifestid(620, "123456789")
      }
    }
    Log("Registration cache status and filtered library scopes passed");
+   // Reconcile a registered title against injected native snapshots, not
+   // against provider metadata. No transport, real files or jobs are created.
+   {
+     using namespace playden::homebrew;
+     Simulation reader(options.fixtures,{},ModelMode::Live);
+     reader.SetSlsSourcePreferencePath(added_test_dir/"sources.ini");
+     reader.action("route:library");
+     const auto id=playden::GameId::Steam(620);
+     auto shows=[&](const std::string& status) {
+       const auto& rows=reader.view().rows;
+       return std::any_of(rows.begin(),rows.end(),[&](const auto& row){
+         return row.key=="added-game-620" && row.action=="added-game-info" &&
+                row.kind==RowKind::Action && row.subtitle.find(status)!=std::string::npos;
+       });
+     };
+     LiveInstallJob job;
+     job.game_id=id;
+     job.state=JobState::Downloading;
+     reader.UpdateInstalls({job},{});
+     if(!shows("Downloading")){StartupError("Native transfer status missing from registration");return 8;}
+     reader.UpdateInstalls({},{{id,0,"external",false}});
+     if(!shows("Storage unavailable")){StartupError("Unavailable managed installation status missing");return 8;}
+     if(!reader.action("click:rail-installed") || !shows("Installed files recorded")){
+       StartupError("Known managed installation missing from Installed scope");return 8;
+     }
+     reader.UpdateInstalls({},{});
+     if(shows("Registered only")){StartupError("Removed installation remains in Installed scope");return 8;}
+     if(!reader.action("click:rail-all") || !shows("Not installed")){
+       StartupError("Registration lost after native installation removed");return 8;
+     }
+   }
+   Log("Registered title native installation-state projection passed");
    // Unregister must not modify real Steam entitlements and must survive restart.
    {
      playden::homebrew::Simulation remover(options.fixtures,{},playden::homebrew::ModelMode::Simulation);

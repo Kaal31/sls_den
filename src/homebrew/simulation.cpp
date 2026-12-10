@@ -4882,13 +4882,40 @@ void Simulation::rebuild_view() {
         const auto games = visible_games();
         // Count independently registered Steam Store titles in the same unified
         // library, but never interpret them as Steam-owned or installed.
-        // A catalog-only registration cannot satisfy an installed, imported,
-        // compatibility, collection or other filter that requires a real Game.
+        // Registration does not establish ownership. A native install/job
+        // snapshot may nevertheless exist for a title absent from the library.
+        // Display these facts without exposing installation or launch actions.
+        const auto registration_installation=[&](GameId id)->const Installation* {
+            const auto found=std::find_if(state_.installations.begin(),state_.installations.end(),
+                [&](const Installation& item){return item.game_id==id;});
+            return found==state_.installations.end()?nullptr:&*found;
+        };
+        const auto registration_transfer=[&](GameId id)->const Job* {
+            const auto found=std::find_if(state_.jobs.begin(),state_.jobs.end(),
+                [&](const Job& job){
+                    return job.game_id==id && job.state!=JobState::Downloaded &&
+                           job.state!=JobState::Cancelled;
+                });
+            return found==state_.jobs.end()?nullptr:&*found;
+        };
+        const auto registration_install_status=[&](GameId id)->std::string {
+            if(const auto* installation=registration_installation(id))
+                return installation->available?"Installed files recorded":"Installed files recorded · Storage unavailable";
+            if(const auto* job=registration_transfer(id))
+                return job->checking_licenses?"Checking licenses":JobStateText(*job);
+            return "Not installed";
+        };
+        // A catalog-only registration cannot satisfy an imported, compatibility,
+        // collection or other filter requiring a real Game. Installed membership
+        // is instead grounded in the native installation snapshot.
         // Use the same visibility predicate for the count and the displayed rows.
-        const auto registration_visible=[&](std::uint32_t app,std::string_view name) {
+        const auto registration_visible=[&](std::uint32_t app,const std::string& name) {
             const auto id=GameId::Steam(app);
-            if(state_.library.scope!="all" || state_.library.hidden.contains(id))return false;
-            for(const auto* filter:{"installed","genre-adventure","controller-full","compat-playable","empty-fixture"})
+            if((state_.library.scope!="all" && state_.library.scope!="installed") ||
+               state_.library.hidden.contains(id))return false;
+            if((state_.library.scope=="installed" || state_.library.filters.contains("installed")) &&
+               !registration_installation(id))return false;
+            for(const auto* filter:{"genre-adventure","controller-full","compat-playable","empty-fixture"})
                 if(state_.library.filters.contains(filter))return false;
             return state_.library.query.empty() ||
                 FoldLibraryText(name).find(FoldLibraryText(state_.library.query))!=std::string::npos;
@@ -4965,14 +4992,14 @@ void Simulation::rebuild_view() {
             }
             if(!in_library) {
                 auto& added=row("added-game-"+std::to_string(app_id),RowKind::Action,name,"added-game-info");
-                added.subtitle="Steam App ID "+std::to_string(app_id)+" · Registered only · Not installed";
+                added.subtitle="Steam App ID "+std::to_string(app_id)+" · Registered only · "+registration_install_status(id);
                 if(const auto* record=added_game_registry_.Find(app_id);record && !record->source_id.empty())
                     added.subtitle+=" · SLS "+record->source_id;
                 added.subtitle+=" · "+cache_status(app_id);
                 if(state_.badge_enabled[1])added.badge="ADDED";
                 auto& status=row("added-status-"+std::to_string(app_id),RowKind::Action,
                     "Preparation and fixes · "+name,"added-game-status");
-                status.subtitle="No authorized installation associated with this registration · Apply Fix unavailable";
+                status.subtitle="Registration does not establish access · "+registration_install_status(id)+" · Apply Fix unavailable";
             }
             auto& discover=row("added-discover-"+std::to_string(app_id),RowKind::Action,
                 "Check SLS sources · "+name,"added-game-discover");
@@ -4982,7 +5009,7 @@ void Simulation::rebuild_view() {
                 diagnostic->second;
             // Status is advisory and read-only; rendering does not schedule a
             // network request, interpret a cache hit as ownership, or change access.
-            if(in_library)discover.subtitle+=" · "+cache_status(app_id);
+            if(in_library)discover.subtitle+=" · "+cache_status(app_id)+" · "+registration_install_status(id);
             auto& remove=row("remove-added-"+std::to_string(app_id),RowKind::Action,
                 "Remove "+name+" from Lua Den","added-game-remove");
             remove.subtitle="Unregister only · Does not delete any installed files";
