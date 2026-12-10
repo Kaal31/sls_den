@@ -975,7 +975,147 @@ void RegistrySaveWorksInANonAsciiRoot(const std::filesystem::path& base) {
 }
 #endif
 
+// Local download preferences (default volume, dismissed Completed entries) are saved with the
+// same atomic replace as the job registry: the new bytes are checked and flushed before they
+// replace the saved file, a failed save keeps the saved file and leaves no temporary file, and a
+// second save replaces the first one (Windows CRT rename refuses an existing destination).
+struct PreferenceRoot {
+  std::filesystem::path primary;
+  std::filesystem::path second;
+  std::filesystem::path third;
+  std::vector<InstallVolume> volumes;
+  explicit PreferenceRoot(const std::filesystem::path& base) : primary(base), second(base.string() + "-2"), third(base.string() + "-3") {
+    std::error_code error;
+    std::filesystem::remove_all(primary, error);
+    std::filesystem::remove_all(second, error);
+    std::filesystem::remove_all(third, error);
+    std::filesystem::create_directories(primary);
+    std::filesystem::create_directories(second);
+    std::filesystem::create_directories(third);
+    for (const char* app : {"70", "71"}) {
+      std::filesystem::create_directories(primary / app);
+      std::ofstream(primary / app / ".playden-install.json") << "{\"install_bytes\":4096}";
+    }
+    std::ofstream(primary / ".playden-games") << "70\tinternal\t4096\n71\tinternal\t4096\n";
+    volumes = {{"internal", "Console storage", primary.string(), true},
+               {"m2", "M.2 SSD", second.string(), true},
+               {"usb1", "USB drive 2", third.string(), true}};
+  }
+  ~PreferenceRoot() {
+    std::error_code error;
+    std::filesystem::remove_all(primary, error);
+    std::filesystem::remove_all(second, error);
+    std::filesystem::remove_all(third, error);
+  }
+  std::filesystem::path DefaultVolume() const { return primary / ".playden-default-volume"; }
+  std::filesystem::path Dismissed() const { return primary / ".playden-downloads-dismissed"; }
+};
+
+void RepeatedPreferenceSavesReplaceTheSavedFile(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  CHECK(Installed(service.Snapshot(), SteamId(70)) && Installed(service.Snapshot(), SteamId(71)));
+
+  service.SetDefaultVolume("m2");
+  CHECK(ReadWhole(files.DefaultVolume()).find("m2") == 0);
+  CHECK(service.Snapshot().default_volume_saved);
+  service.SetDefaultVolume("usb1");
+  CHECK(ReadWhole(files.DefaultVolume()).find("usb1") == 0);
+  CHECK(service.Snapshot().default_volume_saved);
+  CHECK(!std::filesystem::exists(files.DefaultVolume().string() + ".tmp"));
+
+  service.DismissCompleted(SteamId(70));
+  const auto first = ReadWhole(files.Dismissed());
+  CHECK(first.find("70\t") == 0 && first.find("71\t") == std::string::npos);
+  service.DismissCompleted(SteamId(71));
+  const auto both = ReadWhole(files.Dismissed());
+  CHECK(both.find("70\t") != std::string::npos && both.find("71\t") != std::string::npos);
+  CHECK(!std::filesystem::exists(files.Dismissed().string() + ".tmp"));
+
+  Runner again_runner(sessions);
+  InstallService again(again_runner, files.volumes);
+  CHECK(again.Snapshot().default_volume_id == "usb1");
+  CHECK(again.Snapshot().completed.empty());
+}
+
+void FailedPreferenceReplaceKeepsTheSavedFiles(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  service.SetDefaultVolume("m2");
+  service.DismissCompleted(SteamId(70));
+  const auto saved_default = ReadWhole(files.DefaultVolume());
+  const auto saved_dismissed = ReadWhole(files.Dismissed());
+  CHECK(saved_default.find("m2") == 0 && saved_dismissed.find("70\t") == 0);
+#ifdef _WIN32
+  // Another program holding the files open without sharing refuses the replace.
+  HANDLE held_default = ::CreateFileA(files.DefaultVolume().string().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+  HANDLE held_dismissed = ::CreateFileA(files.Dismissed().string().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+  CHECK(held_default != INVALID_HANDLE_VALUE && held_dismissed != INVALID_HANDLE_VALUE);
+  service.SetDefaultVolume("usb1");
+  service.DismissCompleted(SteamId(71));
+  ::CloseHandle(held_default);
+  ::CloseHandle(held_dismissed);
+#else
+  // A directory where the saved file should be makes the rename fail.
+  for (const auto& path : {files.DefaultVolume(), files.Dismissed()}) {
+    std::filesystem::remove(path);
+    std::filesystem::create_directories(path / "keep");
+  }
+  service.SetDefaultVolume("usb1");
+  service.DismissCompleted(SteamId(71));
+#endif
+  CHECK(!std::filesystem::exists(files.DefaultVolume().string() + ".tmp"));
+  CHECK(!std::filesystem::exists(files.Dismissed().string() + ".tmp"));
+#ifdef _WIN32
+  CHECK(ReadWhole(files.DefaultVolume()) == saved_default);
+  CHECK(ReadWhole(files.Dismissed()) == saved_dismissed);
+#endif
+}
+
+#ifndef _WIN32
+void FailedPreferenceFlushKeepsTheSavedFiles(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  service.SetDefaultVolume("m2");
+  service.DismissCompleted(SteamId(70));
+  const auto saved_dismissed = ReadWhole(files.Dismissed());
+  g_fsync_calls = 0;
+  service.SetDefaultVolume("usb1");
+  CHECK(g_fsync_calls >= 1);  // the new choice reaches the disk before it replaces the saved one
+  g_fsync_calls = 0;
+  service.DismissCompleted(SteamId(71));
+  CHECK(g_fsync_calls >= 1);
+  const auto published_dismissed = ReadWhole(files.Dismissed());
+  CHECK(published_dismissed.find("71\t") != std::string::npos);
+
+  // Now the disk refuses to flush: the saved files must stay as they were, no temporary file is
+  // left, and the choice is reported as not saved.
+  g_fsync_fails = true;
+  service.SetDefaultVolume("m2");
+  service.ClearCompleted();
+  g_fsync_fails = false;
+  CHECK(ReadWhole(files.DefaultVolume()).find("usb1") == 0);
+  CHECK(ReadWhole(files.Dismissed()) == published_dismissed);  // ClearCompleted could not publish its rewrite
+  CHECK(!std::filesystem::exists(files.DefaultVolume().string() + ".tmp"));
+  CHECK(!std::filesystem::exists(files.Dismissed().string() + ".tmp"));
+  CHECK(!service.Snapshot().default_volume_saved);
+}
+#endif
+
 int main() {
+  RepeatedPreferenceSavesReplaceTheSavedFile(std::filesystem::temp_directory_path() / ("playden-preference-repeat-" + std::to_string(::getpid())));
+  FailedPreferenceReplaceKeepsTheSavedFiles(std::filesystem::temp_directory_path() / ("playden-preference-replace-" + std::to_string(::getpid())));
+#ifndef _WIN32
+  FailedPreferenceFlushKeepsTheSavedFiles(std::filesystem::temp_directory_path() / ("playden-preference-flush-" + std::to_string(::getpid())));
+#endif
   RegistrySaveReachesDiskBeforeItReplaces(std::filesystem::temp_directory_path() / ("playden-registry-save-" + std::to_string(::getpid())));
   FailedRegistryReplaceKeepsTheLiveRegistry(std::filesystem::temp_directory_path() / ("playden-registry-replace-" + std::to_string(::getpid())));
 #ifndef _WIN32
