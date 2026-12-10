@@ -4997,9 +4997,11 @@ void Simulation::rebuild_view() {
                     added.subtitle+=" · SLS "+record->source_id;
                 added.subtitle+=" · "+cache_status(app_id);
                 if(state_.badge_enabled[1])added.badge="ADDED";
+                const bool has_transfer=registration_transfer(id)!=nullptr;
                 auto& status=row("added-status-"+std::to_string(app_id),RowKind::Action,
-                    "Preparation and fixes · "+name,"added-game-status");
-                status.subtitle="Registration does not establish access · "+registration_install_status(id)+" · Apply Fix unavailable";
+                    (has_transfer?"View transfer · ":"Installation status · ")+name,"added-game-status");
+                status.subtitle=registration_install_status(id)+
+                    (has_transfer?" · Open existing Downloads queue":" · Registration does not establish access · Apply Fix unavailable");
             }
             auto& discover=row("added-discover-"+std::to_string(app_id),RowKind::Action,
                 "Check SLS sources · "+name,"added-game-discover");
@@ -7055,10 +7057,36 @@ void Simulation::activate() {
         }
     }
     else if(action_name=="added-game-status") {
-        if(selected.key.rfind("added-status-",0)==0)
-            push_notice({"registration-not-prepared",
-                "This is a catalog registration, not an installed game. No fixes are available until game files and a verified installation path are present.",
-                "",false,0,true});
+        constexpr std::string_view prefix="added-status-";
+        if(selected.key.rfind(prefix,0)==0) {
+            const auto key=selected.key.substr(prefix.size());
+            const auto registered=std::find_if(manually_added_games_.begin(),manually_added_games_.end(),
+                [&](const auto& item){return std::to_string(item.first)==key;});
+            if(registered!=manually_added_games_.end()) {
+                const auto id=GameId::Steam(registered->first);
+                const auto transfer=std::find_if(state_.jobs.begin(),state_.jobs.end(),
+                    [&](const Job& job){return job.game_id==id &&
+                        job.state!=JobState::Downloaded && job.state!=JobState::Cancelled;});
+                if(transfer!=state_.jobs.end()) {
+                    // Navigation only: the existing native queue owns all
+                    // operations and access decisions. Do not enqueue a request.
+                    state_.navigation.route=Route::Downloads;
+                    state_.navigation.library_rail_focused=false;
+                    state_.navigation.tab_focus=2;
+                    state_.navigation.selected_index=0;
+                    state_.navigation.focus_key="job-"+transfer->id;
+                    queue_shown_=false;
+                } else {
+                    const auto installation=std::find_if(state_.installations.begin(),state_.installations.end(),
+                        [&](const Installation& item){return item.game_id==id;});
+                    const std::string status=installation==state_.installations.end()?"No managed installation recorded."
+                        : installation->available?"Managed installation recorded.":"Managed installation recorded; storage unavailable.";
+                    push_notice({"registration-not-prepared",status+
+                        " Registration does not establish ownership or verified access. Fixes and launch are unavailable here.",
+                        "",false,0,true});
+                }
+            }
+        }
     }
     else if(action_name=="added-game-info" || action_name=="added-game-remove") {
         const bool remove=action_name=="added-game-remove";

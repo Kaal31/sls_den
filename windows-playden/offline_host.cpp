@@ -423,6 +423,14 @@ setManifestid(620, "123456789")
      job.state=JobState::Downloading;
      reader.UpdateInstalls({job},{});
      if(!shows("Downloading")){StartupError("Native transfer status missing from registration");return 8;}
+     if(!reader.action("click-row:added-status-620") ||
+        reader.state().navigation.route!=Route::Downloads ||
+        !reader.TakeInstallRequests().empty()){
+       StartupError("Registration transfer navigation changed native operations");return 8;
+     }
+     if(!reader.action("l1") || reader.state().navigation.route!=Route::Library){
+       StartupError("Unable to return from native queue to registration library");return 8;
+     }
      reader.UpdateInstalls({},{{id,0,"external",false}});
      if(!shows("Storage unavailable")){StartupError("Unavailable managed installation status missing");return 8;}
      if(!reader.action("click:rail-installed") || !shows("Installed files recorded")){
