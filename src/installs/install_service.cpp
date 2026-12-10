@@ -180,20 +180,28 @@ bool FlushToDisk(FILE* file) {
 #endif
 }
 
-// A registry that exists but could not be opened was loaded as empty. Saving over it would erase
-// the games it still lists, so it is moved aside (and kept) before the first save writes a new
-// one. False means it could not be moved: the save must leave it alone.
-bool KeepUnreadableRegistry(const std::string& path) {
+// A saved file that exists but could not be opened was loaded as empty (or as the default). Saving
+// over it would erase what it still holds, so it is moved aside (and kept, never removed) as
+// "<path>.unreadable-N" before the first save writes a new one. False means it could not be moved
+// (or all 99 names are taken): the save must leave it alone. A file that opens is left for the
+// save to replace, whatever its content, unless `unreadable_at_load` says it could not be opened
+// when it was loaded: its content was never seen, so it is kept aside even if it opens now. The
+// flag is cleared once the file is kept or gone.
+bool KeepUnreadableFile(const std::string& path, bool* unreadable_at_load = nullptr) {
   errno = 0;
   if (FILE* file = std::fopen(path.c_str(), "r")) {
     std::fclose(file);
+    if (!unreadable_at_load || !*unreadable_at_load) return true;
+  } else if (errno == ENOENT) {
+    if (unreadable_at_load) *unreadable_at_load = false;
     return true;
   }
-  if (errno == ENOENT) return true;
   for (int number = 1; number <= 99; ++number) {
     const auto aside = path + ".unreadable-" + std::to_string(number);
     if (Exists(aside)) continue;
-    return std::rename(path.c_str(), aside.c_str()) == 0;
+    const bool kept = std::rename(path.c_str(), aside.c_str()) == 0;
+    if (kept && unreadable_at_load) *unreadable_at_load = false;
+    return kept;
   }
   return false;
 }
@@ -383,11 +391,23 @@ void InstallService::Scan() {
   }
   if (FILE* file = std::fopen((primary + "/" + kDefaultVolume).c_str(), "r")) {
     char line[64] = {};
-    if (std::fgets(line, sizeof(line), file)) {
+    const bool got = std::fgets(line, sizeof(line), file) != nullptr;
+    // Only the first line is the choice, but the rest of the file is read too, so that a read
+    // error further on is noticed. A read error (not end of file) means the content was not fully
+    // seen: whatever was read is not trusted, and the file is treated as unreadable at load, so the
+    // next save keeps it aside instead of replacing it.
+    char rest[256];
+    while (std::fgets(rest, sizeof(rest), file)) {
+    }
+    if (std::ferror(file)) {
+      default_volume_file_unreadable_ = true;
+    } else if (got) {
       const std::string id(line, std::strcspn(line, "\r\n"));
       if (const auto* volume = FindVolume(id); volume && volume->available) default_volume_id_ = id;
     }
     std::fclose(file);
+  } else if (errno != ENOENT) {
+    default_volume_file_unreadable_ = true;  // kept aside by the first save, not overwritten
   }
   for (const auto& entry : entries) {
     const auto* volume = FindVolume(entry.volume_id);
@@ -447,7 +467,16 @@ void InstallService::Scan() {
       if (id && parsed.ec == std::errc{} && parsed.ptr == time.data() + time.size() && finished > 0)
         dismissed_.emplace_back(*id, static_cast<std::int64_t>(finished));
     }
+    // A read error partway through: what was read is partial, so it is not trusted. The dismissals
+    // already read are dropped (the list is loaded as empty) and the file is kept aside by the
+    // next save.
+    if (std::ferror(file)) {
+      dismissed_.clear();
+      dismissed_file_unreadable_ = true;
+    }
     std::fclose(file);
+  } else if (errno != ENOENT) {
+    dismissed_file_unreadable_ = true;  // kept aside by the first save, not overwritten
   }
   ++revision_;
 }
@@ -461,7 +490,7 @@ void InstallService::SaveRegistry() {
   mkdir(primary.c_str(), 0777);
 #endif
   const auto path = primary + "/" + kRegistry;
-  if (!KeepUnreadableRegistry(path)) return;
+  if (!KeepUnreadableFile(path)) return;
   // A failed save leaves the live registry as it was and removes its partial temporary file; the
   // next change saves again.
   SaveFileAtomically(path, [&](FILE* registry) {
@@ -489,8 +518,13 @@ void InstallService::SaveDefaultVolume() {
   mkdir(primary.c_str(), 0777);
 #endif
   const auto path = primary + "/" + kDefaultVolume;
-  // A full disk refuses the write; the choice still holds for this session and is saved again
-  // with the registry.
+  // An unreadable saved choice is kept aside first; if that fails nothing is written. Either way
+  // a refused save leaves the choice holding for this session, and it is tried again with the
+  // registry. A full disk refuses the write the same way.
+  if (!KeepUnreadableFile(path, &default_volume_file_unreadable_)) {
+    default_volume_saved_ = false;
+    return;
+  }
   default_volume_saved_ = SaveFileAtomically(
       path, [&](FILE* file) { return std::fprintf(file, "%s\n", default_volume_id_.c_str()) > 0; });
 }
@@ -509,6 +543,8 @@ void InstallService::SaveDismissed() {
   mkdir(primary.c_str(), 0777);
 #endif
   const auto path = primary + "/" + kDismissed;
+  // An unreadable dismissed list is kept aside first; if that fails the list is not saved.
+  if (!KeepUnreadableFile(path, &dismissed_file_unreadable_)) return;
   SaveFileAtomically(path, [&](FILE* file) {
     bool written = true;
     for (const auto& [id, finished] : dismissed_)

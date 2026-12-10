@@ -5,15 +5,20 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1110,11 +1115,431 @@ void FailedPreferenceFlushKeepsTheSavedFiles(const std::filesystem::path& base) 
 }
 #endif
 
+// An unreadable preference file (it exists, but cannot be opened) is not a missing one: the
+// service starts with the default choice, and replacing the file would destroy what it still
+// holds. Before the first save the file is moved aside as "<file>.unreadable-N" and kept; if it
+// cannot be moved, nothing is written and the save is refused (the choice lasts for the session,
+// and Snapshot reports a default volume that is not saved). A readable file with content the
+// loader does not understand is not unreadable; the next save replaces it, as before.
+namespace {
+std::vector<std::filesystem::path> AsidesOf(const std::filesystem::path& file) {
+  std::vector<std::filesystem::path> found;
+  const auto prefix = file.filename().string() + ".unreadable-";
+  for (const auto& entry : std::filesystem::directory_iterator(file.parent_path()))
+    if (entry.path().filename().string().rfind(prefix, 0) == 0) found.push_back(entry.path());
+  std::sort(found.begin(), found.end());
+  return found;
+}
+constexpr const char* kSyntheticDefault = "m2\n";
+constexpr const char* kSyntheticDismissed = "70\t1\n#synthetic-sentinel\n";
+void SeedPreferences(const PreferenceRoot& files) {
+  std::ofstream(files.DefaultVolume(), std::ios::binary) << kSyntheticDefault;
+  std::ofstream(files.Dismissed(), std::ios::binary) << kSyntheticDismissed;
+}
+}  // namespace
+
+#if defined(__linux__)
+// Test-only read-error injection (Linux seccomp user notification). A supervisor thread answers
+// every read() of this process: reads of a file whose path contains a chosen substring fail with
+// EIO (optionally only after the first `skip` of them succeed, so a read fails partway through a
+// file), every other read is let through unchanged. Nothing in the code under test is modified.
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <pthread.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+
+struct ReadFault {
+  std::mutex mutex;
+  std::string substring;
+  long skip = 0;
+  long seen = 0;
+  int listener = -1;
+};
+ReadFault g_read_fault;
+
+void* ReadFaultSupervisor(void*) {
+  for (;;) {
+    auto* request = static_cast<struct seccomp_notif*>(std::calloc(1, sizeof(struct seccomp_notif)));
+    auto* response = static_cast<struct seccomp_notif_resp*>(std::calloc(1, sizeof(struct seccomp_notif_resp)));
+    if (::ioctl(g_read_fault.listener, SECCOMP_IOCTL_NOTIF_RECV, request) != 0) return nullptr;
+    response->id = request->id;
+    bool fail = false;
+    {
+      std::lock_guard<std::mutex> lock(g_read_fault.mutex);
+      if (!g_read_fault.substring.empty()) {
+        char link[64];
+        char target[1024];
+        std::snprintf(link, sizeof(link), "/proc/%d/fd/%d", static_cast<int>(request->pid), static_cast<int>(request->data.args[0]));
+        const ssize_t length = ::readlink(link, target, sizeof(target) - 1);
+        if (length > 0) {
+          target[length] = '\0';
+          if (std::strstr(target, g_read_fault.substring.c_str()) && ++g_read_fault.seen > g_read_fault.skip) fail = true;
+        }
+      }
+    }
+    if (fail) {
+      response->error = -EIO;
+    } else {
+      response->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+    }
+    ::ioctl(g_read_fault.listener, SECCOMP_IOCTL_NOTIF_SEND, response);
+    std::free(request);
+    std::free(response);
+  }
+}
+
+bool InstallReadFault() {
+  struct sock_filter code[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_read, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  struct sock_fprog program = {sizeof(code) / sizeof(code[0]), code};
+  ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+  g_read_fault.listener = static_cast<int>(::syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &program));
+  if (g_read_fault.listener < 0) return false;
+  pthread_t thread;
+  if (::pthread_create(&thread, nullptr, ReadFaultSupervisor, nullptr) != 0) return false;
+  ::pthread_detach(thread);
+  return true;
+}
+
+void ArmReadFault(const std::string& substring, long skip) {
+  std::lock_guard<std::mutex> lock(g_read_fault.mutex);
+  g_read_fault.substring = substring;
+  g_read_fault.skip = skip;
+  g_read_fault.seen = 0;
+}
+void DisarmReadFault() { ArmReadFault("", 0); }
+#endif
+
+#if defined(__linux__)
+// A read that fails partway through loading a preference file (an I/O error, not end of file)
+// leaves the content only partly seen. It is treated like a file that could not be opened at load:
+// what was read is not trusted, and the next save keeps the file aside instead of replacing it.
+// The read error is injected by the seccomp supervisor above, which fails the second read of the
+// named file; the files are larger than one stdio buffer so the first read succeeds.
+std::int64_t FinishTime(const PreferenceRoot& files, const char* app) {
+  struct stat info {};
+  CHECK(::stat((files.primary / app / ".playden-install.json").c_str(), &info) == 0);
+  return static_cast<std::int64_t>(info.st_mtime);
+}
+
+void PreferenceReadErrorPartwayIsUnreadableAtLoad(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  {
+    std::ofstream out(files.DefaultVolume(), std::ios::binary);
+    out << "m2\n";
+    for (int i = 0; i < 3000; ++i) out << "#synthetic-padding-line\n";
+  }
+  {
+    std::ofstream out(files.Dismissed(), std::ios::binary);
+    out << "70\t" << FinishTime(files, "70") << "\n";
+    for (int i = 0; i < 3000; ++i) out << "#synthetic-padding-line\n";
+  }
+  const auto saved_default = ReadWhole(files.DefaultVolume());
+  const auto saved_dismissed = ReadWhole(files.Dismissed());
+  if (!InstallReadFault()) return;  // no seccomp user notification here: nothing to test
+
+  Sessions sessions;
+  Runner runner(sessions);
+  std::unique_ptr<InstallService> service;
+  ArmReadFault(".playden-default-volume", 1);
+  service.reset(new InstallService(runner, files.volumes));
+  DisarmReadFault();
+  // The first line said "m2", but the read failed afterwards, so the choice is not trusted.
+  CHECK(service->Snapshot().default_volume_id == "internal");
+  service->SetDefaultVolume("usb1");
+  CHECK(service->Snapshot().default_volume_saved);
+  auto default_asides = AsidesOf(files.DefaultVolume());
+  CHECK(default_asides.size() == 1);
+  CHECK(ReadWhole(default_asides[0]) == saved_default);
+  CHECK(ReadWhole(files.DefaultVolume()).find("usb1") == 0);
+  service.reset();
+
+  {
+    Runner control_runner(sessions);
+    InstallService control(control_runner, files.volumes);
+    CHECK(control.Snapshot().completed.size() == 1);  // the saved dismissal of 70 is read
+  }
+  ArmReadFault(".playden-downloads-dismissed", 1);
+  service.reset(new InstallService(runner, files.volumes));
+  DisarmReadFault();
+  // The first line dismissed 70, but the read failed afterwards: no dismissal is trusted, so both
+  // finished downloads are listed again.
+  CHECK(service->Snapshot().completed.size() == 2);
+  service->DismissCompleted(SteamId(71));
+  const auto dismissed_asides = AsidesOf(files.Dismissed());
+  CHECK(dismissed_asides.size() == 1);
+  CHECK(ReadWhole(dismissed_asides[0]) == saved_dismissed);
+  CHECK(ReadWhole(files.Dismissed()).find("71\t") == 0);
+}
+#endif
+
+
+#ifndef _WIN32
+// A mode of 0 makes a file unreadable for an ordinary user; where the rights ignore the mode there
+// is nothing to test.
+bool MakeUnreadable(const std::filesystem::path& path) {
+  ::chmod(path.c_str(), 0);
+  if (std::ifstream(path)) {
+    ::chmod(path.c_str(), 0600);
+    return false;
+  }
+  return true;
+}
+
+void UnreadablePreferencesAreSetAsideNotOverwritten(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  SeedPreferences(files);
+  if (!MakeUnreadable(files.DefaultVolume()) || !MakeUnreadable(files.Dismissed())) return;
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  // The unreadable files were loaded as no choice and no dismissals.
+  CHECK(service.Snapshot().default_volume_id == "internal");
+  service.SetDefaultVolume("usb1");
+  service.DismissCompleted(SteamId(71));
+  CHECK(service.Snapshot().default_volume_saved);
+  auto default_asides = AsidesOf(files.DefaultVolume());
+  auto dismissed_asides = AsidesOf(files.Dismissed());
+  CHECK(default_asides.size() == 1 && dismissed_asides.size() == 1);
+  CHECK(default_asides[0].filename() == ".playden-default-volume.unreadable-1");
+  CHECK(dismissed_asides[0].filename() == ".playden-downloads-dismissed.unreadable-1");
+  ::chmod(default_asides[0].c_str(), 0600);
+  ::chmod(dismissed_asides[0].c_str(), 0600);
+  CHECK(ReadWhole(default_asides[0]) == kSyntheticDefault);
+  CHECK(ReadWhole(dismissed_asides[0]) == kSyntheticDismissed);
+  CHECK(ReadWhole(files.DefaultVolume()).find("usb1") == 0);
+  CHECK(ReadWhole(files.Dismissed()).find("71\t") == 0);
+  CHECK(!std::filesystem::exists(files.DefaultVolume().string() + ".tmp"));
+  CHECK(!std::filesystem::exists(files.Dismissed().string() + ".tmp"));
+
+  // A second unreadable file does not take the first one's place.
+  CHECK(MakeUnreadable(files.DefaultVolume()) && MakeUnreadable(files.Dismissed()));
+  service.SetDefaultVolume("m2");
+  service.DismissCompleted(SteamId(70));
+  CHECK(service.Snapshot().default_volume_saved);
+  default_asides = AsidesOf(files.DefaultVolume());
+  dismissed_asides = AsidesOf(files.Dismissed());
+  CHECK(default_asides.size() == 2 && dismissed_asides.size() == 2);
+  ::chmod(default_asides[1].c_str(), 0600);
+  CHECK(ReadWhole(default_asides[0]) == kSyntheticDefault);
+  CHECK(ReadWhole(default_asides[1]).find("usb1") == 0);
+  CHECK(ReadWhole(files.DefaultVolume()).find("m2") == 0);
+  CHECK(ReadWhole(files.Dismissed()).find("70\t") != std::string::npos);
+}
+
+// A file that could not be read at start-up was never loaded, so it is kept aside by the next
+// save even if it can be opened again by then (the new file would otherwise replace content the
+// service never saw).
+void PreferenceUnreadableAtStartIsKeptEvenIfReadableLater(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  SeedPreferences(files);
+  if (!MakeUnreadable(files.DefaultVolume()) || !MakeUnreadable(files.Dismissed())) return;
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  ::chmod(files.DefaultVolume().c_str(), 0600);
+  ::chmod(files.Dismissed().c_str(), 0600);
+  service.SetDefaultVolume("usb1");
+  service.DismissCompleted(SteamId(71));
+  CHECK(service.Snapshot().default_volume_saved);
+  const auto default_asides = AsidesOf(files.DefaultVolume());
+  const auto dismissed_asides = AsidesOf(files.Dismissed());
+  CHECK(default_asides.size() == 1 && dismissed_asides.size() == 1);
+  CHECK(ReadWhole(default_asides[0]) == kSyntheticDefault);
+  CHECK(ReadWhole(dismissed_asides[0]) == kSyntheticDismissed);
+  CHECK(ReadWhole(files.DefaultVolume()).find("usb1") == 0);
+  // It is kept once: a later save replaces the new file without another aside.
+  service.SetDefaultVolume("m2");
+  service.DismissCompleted(SteamId(70));
+  CHECK(AsidesOf(files.DefaultVolume()).size() == 1 && AsidesOf(files.Dismissed()).size() == 1);
+  CHECK(ReadWhole(files.DefaultVolume()).find("m2") == 0);
+}
+
+// If the unreadable file cannot be moved aside, the save is refused and the file is left as it
+// was: no new file replaces it, no temporary file is left, and no aside appears.
+void UnmovableUnreadablePreferencesRefuseTheSave(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  SeedPreferences(files);
+  if (!MakeUnreadable(files.DefaultVolume()) || !MakeUnreadable(files.Dismissed())) return;
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  // A folder that cannot be changed refuses the move (and the temporary file).
+  CHECK(::chmod(files.primary.c_str(), 0500) == 0);
+  service.SetDefaultVolume("usb1");
+  service.DismissCompleted(SteamId(70));
+  const auto refused = service.Snapshot();
+  CHECK(::chmod(files.primary.c_str(), 0700) == 0);
+  CHECK(!refused.default_volume_saved);
+  CHECK(refused.default_volume_id == "usb1");  // the choice still holds for this session
+  CHECK(AsidesOf(files.DefaultVolume()).empty() && AsidesOf(files.Dismissed()).empty());
+  CHECK(!std::filesystem::exists(files.DefaultVolume().string() + ".tmp"));
+  CHECK(!std::filesystem::exists(files.Dismissed().string() + ".tmp"));
+  ::chmod(files.DefaultVolume().c_str(), 0600);
+  ::chmod(files.Dismissed().c_str(), 0600);
+  CHECK(ReadWhole(files.DefaultVolume()) == kSyntheticDefault);
+  CHECK(ReadWhole(files.Dismissed()) == kSyntheticDismissed);
+
+  // With the folder writable again the next save keeps the file aside and goes through.
+  CHECK(MakeUnreadable(files.DefaultVolume()) && MakeUnreadable(files.Dismissed()));
+  service.SetDefaultVolume("m2");
+  service.DismissCompleted(SteamId(70));
+  CHECK(service.Snapshot().default_volume_saved);
+  const auto default_asides = AsidesOf(files.DefaultVolume());
+  const auto dismissed_asides = AsidesOf(files.Dismissed());
+  CHECK(default_asides.size() == 1 && dismissed_asides.size() == 1);
+  ::chmod(default_asides[0].c_str(), 0600);
+  ::chmod(dismissed_asides[0].c_str(), 0600);
+  CHECK(ReadWhole(default_asides[0]) == kSyntheticDefault);
+  CHECK(ReadWhole(dismissed_asides[0]) == kSyntheticDismissed);
+  CHECK(ReadWhole(files.DefaultVolume()).find("m2") == 0);
+}
+#else
+// Another program holding a preference file open without sharing makes it unreadable and
+// unmovable: the save is refused and the file is untouched; once it is released, the next save
+// keeps it aside and goes through.
+void UnreadablePreferencesAreKeptOrRefuseTheSave(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  SeedPreferences(files);
+  const auto hold = [](const std::filesystem::path& path) {
+    return ::CreateFileA(path.string().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  };
+  HANDLE held_default = hold(files.DefaultVolume());
+  HANDLE held_dismissed = hold(files.Dismissed());
+  CHECK(held_default != INVALID_HANDLE_VALUE && held_dismissed != INVALID_HANDLE_VALUE);
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  service.SetDefaultVolume("usb1");
+  service.DismissCompleted(SteamId(70));
+  CHECK(!service.Snapshot().default_volume_saved);
+  CHECK(AsidesOf(files.DefaultVolume()).empty() && AsidesOf(files.Dismissed()).empty());
+  CHECK(!std::filesystem::exists(files.DefaultVolume().string() + ".tmp"));
+  CHECK(!std::filesystem::exists(files.Dismissed().string() + ".tmp"));
+  ::CloseHandle(held_default);
+  ::CloseHandle(held_dismissed);
+  CHECK(ReadWhole(files.DefaultVolume()) == kSyntheticDefault);
+  CHECK(ReadWhole(files.Dismissed()) == kSyntheticDismissed);
+  service.SetDefaultVolume("m2");
+  service.DismissCompleted(SteamId(70));
+  CHECK(service.Snapshot().default_volume_saved);
+  const auto default_asides = AsidesOf(files.DefaultVolume());
+  const auto dismissed_asides = AsidesOf(files.Dismissed());
+  CHECK(default_asides.size() == 1 && dismissed_asides.size() == 1);
+  CHECK(ReadWhole(default_asides[0]) == kSyntheticDefault);
+  CHECK(ReadWhole(dismissed_asides[0]) == kSyntheticDismissed);
+  CHECK(ReadWhole(files.DefaultVolume()).find("m2") == 0);
+  CHECK(ReadWhole(files.Dismissed()).find("70\t") == 0);
+}
+#endif
+
+#ifndef _WIN32
+// The unreadable file is moved aside first, and only then is the new file written. If that write
+// fails, the original path is left with no file: the old content is only in the aside, and the
+// in-memory value (the session's choice, the dismissals) is kept. The next save writes the
+// original path again. Injected with the fsync hook, which fails the flush of the temporary file.
+void FailedWriteAfterSetAsideLeavesTheOriginalPathEmpty(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  SeedPreferences(files);
+  if (!MakeUnreadable(files.DefaultVolume()) || !MakeUnreadable(files.Dismissed())) return;
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  g_fsync_fails = true;
+  service.SetDefaultVolume("usb1");
+  service.DismissCompleted(SteamId(70));
+  g_fsync_fails = false;
+  const auto snapshot = service.Snapshot();
+  CHECK(!snapshot.default_volume_saved);
+  CHECK(snapshot.default_volume_id == "usb1");  // the choice holds for this session
+  CHECK(snapshot.completed.size() == 1 && snapshot.completed[0].id == SteamId(71));  // 70 stays dismissed in memory
+  // The old files are kept aside, byte for byte; the original paths hold nothing now.
+  const auto default_asides = AsidesOf(files.DefaultVolume());
+  const auto dismissed_asides = AsidesOf(files.Dismissed());
+  CHECK(default_asides.size() == 1 && dismissed_asides.size() == 1);
+  ::chmod(default_asides[0].c_str(), 0600);
+  ::chmod(dismissed_asides[0].c_str(), 0600);
+  CHECK(ReadWhole(default_asides[0]) == kSyntheticDefault);
+  CHECK(ReadWhole(dismissed_asides[0]) == kSyntheticDismissed);
+  CHECK(!std::filesystem::exists(files.DefaultVolume()));
+  CHECK(!std::filesystem::exists(files.Dismissed()));
+  CHECK(!std::filesystem::exists(files.DefaultVolume().string() + ".tmp"));
+  CHECK(!std::filesystem::exists(files.Dismissed().string() + ".tmp"));
+
+  // The original paths are missing, not unreadable, so the next save just writes them again and
+  // makes no second aside.
+  service.SetDefaultVolume("m2");
+  service.DismissCompleted(SteamId(71));
+  CHECK(service.Snapshot().default_volume_saved);
+  CHECK(ReadWhole(files.DefaultVolume()).find("m2") == 0);
+  CHECK(std::filesystem::exists(files.Dismissed()));
+  CHECK(AsidesOf(files.DefaultVolume()).size() == 1 && AsidesOf(files.Dismissed()).size() == 1);
+  CHECK(ReadWhole(default_asides[0]) == kSyntheticDefault);
+}
+#endif
+
+// A file that opens is read; content the loader does not understand is not "unreadable", so the
+// next save replaces it as before and no aside is made.
+void MalformedButReadablePreferencesAreReplaced(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  std::ofstream(files.DefaultVolume(), std::ios::binary) << "not a volume id \x01\x02\n";
+  std::ofstream(files.Dismissed(), std::ios::binary) << "garbage\nxx\tyy\n";
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  service.SetDefaultVolume("usb1");
+  service.DismissCompleted(SteamId(70));
+  CHECK(service.Snapshot().default_volume_saved);
+  CHECK(AsidesOf(files.DefaultVolume()).empty() && AsidesOf(files.Dismissed()).empty());
+  CHECK(ReadWhole(files.DefaultVolume()).find("usb1") == 0);
+  CHECK(ReadWhole(files.Dismissed()).find("70\t") == 0);
+}
+
+#if defined(__linux__)
+// The seccomp filter stays installed for the life of the process, and LeakSanitizer stops every
+// thread with ptrace at exit, which never returns for the supervisor thread. So the read-error test
+// runs in a forked child that ends with _exit (no leak check); the parent keeps no filter.
+void RunPreferenceReadErrorTestInChild(const std::filesystem::path& base) {
+  std::fflush(nullptr);
+  const pid_t child = ::fork();
+  CHECK(child >= 0);
+  if (child == 0) {
+    PreferenceReadErrorPartwayIsUnreadableAtLoad(base);
+    std::fflush(nullptr);
+    ::_exit(0);
+  }
+  int status = 0;
+  CHECK(::waitpid(child, &status, 0) == child);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
 int main() {
   RepeatedPreferenceSavesReplaceTheSavedFile(std::filesystem::temp_directory_path() / ("playden-preference-repeat-" + std::to_string(::getpid())));
   FailedPreferenceReplaceKeepsTheSavedFiles(std::filesystem::temp_directory_path() / ("playden-preference-replace-" + std::to_string(::getpid())));
 #ifndef _WIN32
   FailedPreferenceFlushKeepsTheSavedFiles(std::filesystem::temp_directory_path() / ("playden-preference-flush-" + std::to_string(::getpid())));
+#endif
+#if defined(__linux__)
+  RunPreferenceReadErrorTestInChild(std::filesystem::temp_directory_path() / ("playden-preference-readerror-" + std::to_string(::getpid())));
+#endif
+#ifndef _WIN32
+  FailedWriteAfterSetAsideLeavesTheOriginalPathEmpty(std::filesystem::temp_directory_path() / ("playden-preference-aside-fail-" + std::to_string(::getpid())));
+#endif
+  MalformedButReadablePreferencesAreReplaced(std::filesystem::temp_directory_path() / ("playden-preference-malformed-" + std::to_string(::getpid())));
+#ifndef _WIN32
+  UnreadablePreferencesAreSetAsideNotOverwritten(std::filesystem::temp_directory_path() / ("playden-preference-unreadable-" + std::to_string(::getpid())));
+  PreferenceUnreadableAtStartIsKeptEvenIfReadableLater(std::filesystem::temp_directory_path() / ("playden-preference-later-" + std::to_string(::getpid())));
+  UnmovableUnreadablePreferencesRefuseTheSave(std::filesystem::temp_directory_path() / ("playden-preference-unmovable-" + std::to_string(::getpid())));
+#else
+  UnreadablePreferencesAreKeptOrRefuseTheSave(std::filesystem::temp_directory_path() / ("playden-preference-held-" + std::to_string(::getpid())));
 #endif
   RegistrySaveReachesDiskBeforeItReplaces(std::filesystem::temp_directory_path() / ("playden-registry-save-" + std::to_string(::getpid())));
   FailedRegistryReplaceKeepsTheLiveRegistry(std::filesystem::temp_directory_path() / ("playden-registry-replace-" + std::to_string(::getpid())));
