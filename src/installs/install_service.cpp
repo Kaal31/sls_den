@@ -391,7 +391,17 @@ void InstallService::Scan() {
   }
   if (FILE* file = std::fopen((primary + "/" + kDefaultVolume).c_str(), "r")) {
     char line[64] = {};
-    if (std::fgets(line, sizeof(line), file)) {
+    const bool got = std::fgets(line, sizeof(line), file) != nullptr;
+    // Only the first line is the choice, but the rest of the file is read too, so that a read
+    // error further on is noticed. A read error (not end of file) means the content was not fully
+    // seen: whatever was read is not trusted, and the file is treated as unreadable at load, so the
+    // next save keeps it aside instead of replacing it.
+    char rest[256];
+    while (std::fgets(rest, sizeof(rest), file)) {
+    }
+    if (std::ferror(file)) {
+      default_volume_file_unreadable_ = true;
+    } else if (got) {
       const std::string id(line, std::strcspn(line, "\r\n"));
       if (const auto* volume = FindVolume(id); volume && volume->available) default_volume_id_ = id;
     }
@@ -456,6 +466,13 @@ void InstallService::Scan() {
       const auto parsed = std::from_chars(time.data(), time.data() + time.size(), finished);
       if (id && parsed.ec == std::errc{} && parsed.ptr == time.data() + time.size() && finished > 0)
         dismissed_.emplace_back(*id, static_cast<std::int64_t>(finished));
+    }
+    // A read error partway through: what was read is partial, so it is not trusted. The dismissals
+    // already read are dropped (the list is loaded as empty) and the file is kept aside by the
+    // next save.
+    if (std::ferror(file)) {
+      dismissed_.clear();
+      dismissed_file_unreadable_ = true;
     }
     std::fclose(file);
   } else if (errno != ENOENT) {
