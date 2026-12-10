@@ -19,3 +19,6 @@ Questions:
 3. Which app directory name should `DefaultRoot` use, and should the helper own root creation or the caller?
 4. OK to register in the Windows CI list and CMake (`playden_protected_record`) as a separate approved step?
 5. Should a `.tmp` surviving Clear/Put with untrusted ACL ever be force-removed, or always require manual clear?
+
+## Security review follow-up (2026-12-10)
+Strict review of PR #15 pushed as `1c54fe7` (Balzamus). Fixed, each with a test that failed first: Win32 reserved device names as keys (CON/NUL/COM1/...), NTFS case-insensitive key collisions (entropy now folds ASCII case), `Clear` leaving the published record when a stale temp is untrusted (now removes the record first), a leftover temp after `create_private_file` failure, `DefaultRoot` app_dir validation, and docs that overstated "previous generation kept" (post-publish ACL failure leaves the new generation published). Also hardened without a failing test: checked `CloseHandle` before replace, RAII zeroize+LocalFree of DPAPI blobs. Verified: mingw-w64 static under Wine, and stub with g++ 14 ASan/UBSan. Not verified on real Windows (Wine skips protected-DACL and tamper-detection suites). Details: https://github.com/Kaal31/sls_den/pull/15#issuecomment-7585595815
