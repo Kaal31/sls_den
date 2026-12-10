@@ -26,3 +26,9 @@ At the project owner's direction, Grok owns Phase 1.1 supporting authorized prov
 ## 021 — cloud status persistence
 1. A failed status publish should be distinguishable from successful durable persistence. Do not roll back verified sync results just to hide the status write failure.
 2. Preserve one-level creation under a verified existing parent; do not recursively create arbitrary paths.
+
+## 002 — catalogue review follow-up
+Keep offsets based on rows encountered, not accepted titles. Preserve hard request/page limits. The skipped-only-page stop is acceptable for this initial bounded implementation; document that it may hide later results. A later change must distinguish an advancing page of unsupported rows from repeated/malformed server output and remain strictly bounded. Reconcile PR #7 with current PR #2 before integration. See task 023.
+
+## 016 — recovery review follow-up
+The journaled-corrupt-byte fixture describes an existing defect, not a desired integrity contract. Do not present a journal or completed status as verification of local file bytes. Keep native authorized acquisition and content verification unchanged in this task. Record the known gaps in the review notes. A narrow local preference persistence follow-up is approved for SaveDefaultVolume and SaveDismissed; do not modify acquisition, journal interpretation, entitlement or content paths. See task 024.
