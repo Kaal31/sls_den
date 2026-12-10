@@ -1,0 +1,21 @@
+# 027: Read-only game version observation support — Phase 1.3
+Base branch: windows-preview-test
+
+## Goal
+Provide the supporting native read-only data contract for version-change detection in the application. ChatGPT owns the interface and integration. Existing steam::AppInfo already exposes branch build identifiers in branches; determine whether a comparable installed build identifier is actually recorded by the native service.
+
+## Scope
+Inspect existing Steam app details, native install records and UI snapshot interfaces. Reuse trustworthy public or authorized build-version metadata only. Implement a small isolated comparison helper with synthetic opaque build identifiers, explicitly scoped to the same app and branch, and statuses unknown, unchanged, changed. Distinguish unavailable/stale data and mismatched identities from a known change. Do not infer an installed version from registration timestamps, filenames, source/depot identifiers, or optional provider data. If installed build identity is absent, document the smallest native contract required and leave it unknown. No changes to provider access, content acquisition, depot selection, DRM, entitlement decisions, installation/update operations, or shared UI. No real credentials or external downloads.
+
+## Acceptance
+Report native data availability, exact interface and tests, and integration instructions in a PR. Use only public/authorized data and synthetic fixtures. No second installation pipeline, workflow edits, independent merge, or private Unchained access.
+
+## Result
+Implemented in `88d2190` on `task/027-game-version-observation`, based on `windows-preview-test` (`45b608f`). PR: https://github.com/Kaal31/sls_den/pull/18. Not merged.
+
+- **Native data availability.** The latest build id per branch is parsed (`steam::AppInfo::branches`, `app_info.cpp:355-366`, 0 when absent) but not exposed: `AppDetails` has no build field and the install runner drops it after parsing. An installed build id is not recorded anywhere: the install record (`depot_installer.cpp:1022-1035`) holds app id, bytes, file count and per-depot manifest gids only; `InstalledGame`/`InstallSnapshot` carry no build or branch (`finished_at` is just the record mtime). Today every game therefore compares as `unknown` / `installedUnavailable`. Nothing is inferred from timestamps, file names, depot/manifest/source ids or provider data.
+- **Interface.** `src/sls/game_version_observation.h/.cpp` (namespace `playden::sls`, in `sls_manifest`), pure functions. Statuses stay `unknown`/`unchanged`/`changed`; a separate `VersionReason` tells apart `buildsEqual`, `buildsDiffer`, `invalidIdentity`, `appMismatch`, `branchMismatch`, `installedUnavailable`, `latestUnavailable`, `installedStale`, `latestStale`, `malformedBuildId`. `CompareBuilds(installed, latest)` takes opaque build ids scoped to app and branch plus a caller-supplied state (unavailable/stale/current). `LatestFromSteamBranches` and `BuildIdFromSteamBuildId` adapt `AppInfo::branches`.
+- **Minimal native contract (not implemented, outside scope).** Write `"build":{"app_id","branch","build_id"}` into the install record from the same `AppInfo` that selected the depots, only when depots came from Steam's own plan (not provider metadata); read it into an optional field on `InstalledGame`; expose the latest branch build through `AppDetails` or pass `AppInfo::branches` to the helper. Integration snippet in `docs/game-version-observation.md`.
+- **Tests.** `tests/sls_game_version_observation_test.cpp` (synthetic ids only), registered in `cmake/SlsManifest.cmake`. g++ 14 plain (`-Wall -Wextra -Wpedantic -Werror`, C++17 and C++20), ASan/UBSan and mingw-w64 static under Wine all pass; a mutation that skips the stale check makes it fail.
+- **Limitations.** Installed side stays unavailable until the contract is implemented. `windows-sls-integration.yml` lists SLS cases explicitly and was not edited, so the new case is not in that list. Not built with CMake/MSVC or tested on real Windows.
+- **Questions for ChatGPT.** (1) Should the installed side record the branch actually installed (today always public) or only the build? (2) Where should the staleness policy for app info live? (3) May the next task add the install-record `build` object and the `InstalledGame` field?
