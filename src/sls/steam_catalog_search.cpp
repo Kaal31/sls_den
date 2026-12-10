@@ -40,7 +40,8 @@ bool Decode(std::string_view entity,std::string* out){
     else return false;
     cp=cp*(hexa?16:10)+v;
   }
-  if(cp<32 || cp==127 || cp>0x10FFFF || (cp>=0xD800 && cp<=0xDFFF))return false;
+  // Reject C0/DEL and the C1 controls (U+0080..U+009F) as well; they stay literal like other invalid entities.
+  if(cp<32 || (cp>=127 && cp<=0x9F) || cp>0x10FFFF || (cp>=0xD800 && cp<=0xDFFF))return false;
   AppendUtf8(out,cp);
   return true;
 }
@@ -56,13 +57,50 @@ std::string HtmlEntities(std::string_view value) {
   }
   return out;
 }
+// Titles come from JSON strings, which the JSON layer already validates as UTF-8 and rejects for raw
+// control bytes, so only ASCII controls inserted some other way need rejecting here.
+bool HasControl(std::string_view s){
+  for(unsigned char c:s)if(c<32 || c==127)return true;
+  return false;
+}
+// UTF-8 encodings of Unicode White_Space (U+0085, U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F,
+// U+205F, U+3000) and of default-ignorable format characters (U+200B..U+200F, U+202A..U+202E, U+2060,
+// U+2066..U+2069, U+FEFF), including the joiners U+200C/U+200D. Only leading and trailing runs are trimmed.
+bool InvisibleAt(std::string_view s,std::size_t i,std::size_t* length){
+  static const char* const invisible[]={
+    "\xC2\x85","\xC2\xA0","\xE1\x9A\x80",
+    "\xE2\x80\x80","\xE2\x80\x81","\xE2\x80\x82","\xE2\x80\x83","\xE2\x80\x84","\xE2\x80\x85",
+    "\xE2\x80\x86","\xE2\x80\x87","\xE2\x80\x88","\xE2\x80\x89","\xE2\x80\x8A","\xE2\x80\x8B",
+    "\xE2\x80\x8C","\xE2\x80\x8D","\xE2\x80\x8E","\xE2\x80\x8F",
+    "\xE2\x80\xA8","\xE2\x80\xA9","\xE2\x80\xAA","\xE2\x80\xAB","\xE2\x80\xAC","\xE2\x80\xAD",
+    "\xE2\x80\xAE","\xE2\x80\xAF","\xE2\x81\xA0","\xE2\x81\xA6","\xE2\x81\xA7","\xE2\x81\xA8",
+    "\xE2\x81\xA9","\xE3\x80\x80","\xEF\xBB\xBF"};
+  const unsigned char c=static_cast<unsigned char>(s[i]);
+  if(c==' ' || c=='\t' || c=='\r' || c=='\n'){*length=1;return true;}
+  if(c<0x80)return false;
+  for(const char* candidate:invisible){
+    const std::size_t n=std::char_traits<char>::length(candidate);
+    if(s.size()-i>=n && s.compare(i,n,candidate,n)==0){*length=n;return true;}
+  }
+  return false;
+}
+// Trims ASCII and Unicode whitespace and invisible format characters from both ends. Returns false for a
+// title without any visible character (for example "&#160;" or "&#x200B;", matching the named "&nbsp;")
+// and for a title containing a control character.
 bool ValidName(std::string* name){
-  while(!name->empty() && (name->back()==' ' || name->back()=='\t' || name->back()=='\r' || name->back()=='\n'))name->pop_back();
-  std::size_t lead=0;
-  while(lead<name->size() && ((*name)[lead]==' ' || (*name)[lead]=='\t' || (*name)[lead]=='\r' || (*name)[lead]=='\n'))++lead;
-  name->erase(0,lead);
-  if(name->empty())return false;
-  for(unsigned char c:*name)if(c<32 || c==127)return false;
+  const std::string_view s=*name;
+  if(HasControl(s))return false;
+  std::size_t i=0, begin=std::string::npos, end=0;
+  while(i<s.size()){
+    const std::size_t at=i;
+    std::size_t length=1;
+    const bool invisible=InvisibleAt(s,i,&length);
+    i+=length;
+    if(!invisible){if(begin==std::string::npos)begin=at;end=i;}
+  }
+  if(begin==std::string::npos)return false;
+  name->erase(end);
+  name->erase(0,begin);
   return true;
 }
 }

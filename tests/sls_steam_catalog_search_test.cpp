@@ -198,6 +198,28 @@ int main() {
     }
     assert(pages==5001 && all.next_start==10002 && all.titles.size()==10002);
   }
+  // Review follow-up: numeric references for invisible characters must not create blank titles, and C1
+  // control references stay literal like C0/DEL references.
+  {
+    SteamCatalogPage p;
+    assert(ParseSteamStoreSearchPage(body(9,
+      row(1,"&nbsp;")+
+      row(2,"&#160;")+
+      row(3,"&#xA0;")+
+      row(4,"&#8199;")+
+      row(5,"&#x200B;")+
+      row(6,"&#xFEFF;&#x3000;")+
+      row(7,"&#x202E;")+
+      row(8,"&#160;Visible&#x200B;")+
+      row(9,"A&#128;B&#x9F;C&#x85;D")+
+      row(10,"&#x1F468;&#x200D;&#x1F469;")),0,30,&p));
+    // Rows 1-7 are invisible-only and are dropped; rows 8-10 remain, in order.
+    assert(p.titles.size()==3);
+    assert(p.titles[0].app_id==8 && p.titles[0].name=="Visible");
+    assert(p.titles[1].app_id==9 && p.titles[1].name=="A&#128;B&#x9F;C&#x85;D");
+    assert(p.titles[2].app_id==10 && p.titles[2].name=="\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9");
+    assert(p.next_start==10);
+  }
   // Discovery results are catalog entries only: the page type has no ownership, licence or install state.
   static_assert(sizeof(SteamCatalogTitle::app_id)==4,"catalog titles are plain id+name records");
 
