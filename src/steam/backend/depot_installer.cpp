@@ -1032,7 +1032,12 @@ InstallOutcome DepotInstaller::Run(const StoredSession& session, const InstallTa
   for (std::size_t index = 0; index < access.grants.size(); ++index)
     std::fprintf(record, "%s{\"id\":%u,\"manifest\":\"%llu\"}", index ? "," : "", access.grants[index].depot_id,
                  static_cast<unsigned long long>(access.grants[index].manifest_gid));
-  std::fprintf(record, "]}\n");
+  // Optional, additive build observation (installs/installed_build.h). Old readers ignore the key.
+  std::string build_member;
+  if (target.build && target.build->app_id == target.app_id && outcome.skipped_depots.empty() &&
+      (!target.game.valid() || target.game.store == Store::kSteam))
+    build_member = installs::SerializeInstalledBuild(*target.build);
+  std::fprintf(record, "]%s%s}\n", build_member.empty() ? "" : ",", build_member.c_str());
   const bool closed = std::fclose(record) == 0;
   if (!closed || !ReplaceInstallMetadata(temporary, record_path))
     return fail(InstallError::kStorage, "cannot write install record");

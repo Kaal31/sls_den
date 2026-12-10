@@ -240,6 +240,68 @@ void OtherBranchOptionsAreCandidates() {
          dragonwilds.launches[1].executable == "Aqua-Coyote.exe");
 }
 
+// The public branch's build id, from the same app info, is exposed read-only with its branch name; a missing,
+// zero or non-public entry leaves it absent (unknown). Synthetic ids only.
+void LatestBuildIsExposedFromTheSameAppInfo() {
+  const auto info = [](const std::string& branches) {
+    return std::string(R"("appinfo" { "appid" "440" "common" { "name" "Synthetic" "type" "game" })") +
+           R"("config" { "launch" { "0" { "executable" "game.exe" "config" { "oslist" "windows" } } } })" +
+           R"("depots" { "441" { "config" { "oslist" "windows" } "manifests" { "public" { "gid" "11" "size" "3000" } } })" +
+           branches + " } }";
+  };
+  auto details = DetailsFromAppInfo(440, info(R"("branches" { "public" { "buildid" "9001" "timeupdated" "1" } "beta" { "buildid" "9002" } })"));
+  assert(details.available && details.windows_installable);
+  assert(details.latest_build && details.latest_build->branch == "public" && details.latest_build->build_id == "9001");
+  // The public entry is used whatever order the branches are listed in.
+  details = DetailsFromAppInfo(440, info(R"("branches" { "beta" { "buildid" "9002" } "public" { "buildid" "18446744073709551615" } })"));
+  assert(details.latest_build && details.latest_build->build_id == "18446744073709551615");
+  // Unknown: no branches, no public branch, no/zero/non-numeric buildid, a different case.
+  assert(!DetailsFromAppInfo(440, info("")).latest_build);
+  assert(!DetailsFromAppInfo(440, info(R"("branches" { "beta" { "buildid" "9002" } })")).latest_build);
+  assert(!DetailsFromAppInfo(440, info(R"("branches" { "public" { "timeupdated" "1" } })")).latest_build);
+  assert(!DetailsFromAppInfo(440, info(R"("branches" { "public" { "buildid" "0" } })")).latest_build);
+  assert(!DetailsFromAppInfo(440, info(R"("branches" { "public" { "buildid" "abc" } })")).latest_build);
+  assert(!DetailsFromAppInfo(440, info(R"("branches" { "Public" { "buildid" "5" } })")).latest_build);
+  // Unreadable app info and Windows-less apps: details are unavailable or not installable, with the build still the
+  // app info's own (or absent); it never changes which depots are chosen.
+  assert(!DetailsFromAppInfo(440, "not vdf {").latest_build);
+  const auto mac = DetailsFromAppInfo(440, R"("appinfo" { "depots" { "1" { "config" { "oslist" "macos" } "manifests" { "public" { "gid" "1" } } }
+      "branches" { "public" { "buildid" "31" } } } })");
+  assert(mac.available && !mac.windows_installable && mac.latest_build && mac.latest_build->build_id == "31");
+  assert(!mac.install_bytes);
+}
+
+// The service hands the build on unchanged for the generation it was fetched in, and a failed fetch has none.
+void ServiceKeepsBuildWithItsGeneration() {
+  class BuildSource final : public AppDetailsSource {
+   public:
+    std::atomic<bool> fail{false};
+    std::vector<AppDetails> Fetch(const StoredSession&, const std::vector<GameId>& ids, const std::atomic<bool>&) override {
+      if (fail) return {};
+      std::vector<AppDetails> result;
+      for (const auto& id : ids) {
+        AppDetails details;
+        details.id = id;
+        details.available = true;
+        details.latest_build = BranchBuild{"public", std::to_string(*id.steam_app() + 1000)};
+        result.push_back(details);
+      }
+      return result;
+    }
+  };
+  Sessions sessions;
+  BuildSource source;
+  AppDetailsService service(source, sessions);
+  service.Request(SteamId(7), 3);
+  auto first = Await(service, 1);
+  assert(first[0].account_generation == 3 && first[0].latest_build && first[0].latest_build->build_id == "1007");
+  service.Invalidate(4);
+  source.fail = true;
+  service.Request(SteamId(8), 4);
+  const auto failed = Await(service, 1);
+  assert(failed[0].account_generation == 4 && !failed[0].available && !failed[0].latest_build);
+}
+
 int main() {
   SizesCountOnlyLicensedDepots();
   RequestsAreDeduplicatedPerGeneration();
@@ -249,4 +311,6 @@ int main() {
   DefaultBetaKeyIsThePublicBranch();
   OtherBranchOptionsAreCandidates();
   ImpossibleDownloadSizeFallsBackToInstallSize();
+  LatestBuildIsExposedFromTheSameAppInfo();
+  ServiceKeepsBuildWithItsGeneration();
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "installs/installed_build.h"
 #include "library/model.h"
 #include "steam/download_rate.h"
 
@@ -80,6 +81,10 @@ struct InstalledGame {
   std::string volume_id;
   bool available = true;  // false while the game's volume, or its folder on that volume, is missing
   std::int64_t finished_at = 0;  // Unix seconds the install finished (its record's time); 0 unknown
+  // The build this install recorded when it finished, for a Steam game whose record names one.
+  // Absent means unknown: older installs, other stores, imported files and records without a valid
+  // `build` are never backfilled or inferred. See installs/installed_build.h.
+  std::optional<InstalledBuild> build;
 };
 
 // A recent finished download that Downloads lists after the queue until the player dismisses it.
