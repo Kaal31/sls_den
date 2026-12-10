@@ -22,7 +22,7 @@ enum class ProtectedRecordStatus {
   kOk,
   kNotFound,        // Get/Clear only: no published record (Clear maps to kOk).
   kUnsupported,     // Not a Windows build.
-  kInvalidKey,
+  kInvalidKey,      // bad charset/length, leading '.', or Win32 reserved device name
   kInvalidRoot,
   kInvalidPlaintext,  // empty
   kTooLarge,        // plaintext > kProtectedRecordLimit, or file/plaintext cap on read
@@ -36,8 +36,34 @@ constexpr std::size_t kProtectedRecordLimit = 64 * 1024;       // plaintext cap
 constexpr std::size_t kProtectedCiphertextLimit = 80 * 1024;   // read cap
 constexpr std::size_t kProtectedKeyMaxLength = 64;
 
-// Key: 1..64 chars of [A-Za-z0-9._-], not starting with '.'.
-bool IsValidProtectedRecordKey(std::string_view key);
+// True if the part of `name` before its first '.' is a Win32 reserved device
+// name (CON PRN AUX NUL COM0-9 LPT0-9, ASCII case-insensitive). Such a name
+// refers to a device even with an extension ("NUL.v1"), never to a file.
+inline bool IsWin32ReservedDeviceName(std::string_view name) {
+  const std::string_view base = name.substr(0, name.find('.'));
+  if (base.size() != 3 && base.size() != 4) return false;
+  char u[4] = {};
+  for (std::size_t i = 0; i < base.size(); ++i)
+    u[i] = (base[i] >= 'a' && base[i] <= 'z') ? static_cast<char>(base[i] - 32) : base[i];
+  const std::string_view n(u, base.size());
+  if (n == "CON" || n == "PRN" || n == "AUX" || n == "NUL") return true;
+  return n.size() == 4 && (n.substr(0, 3) == "COM" || n.substr(0, 3) == "LPT") &&
+         n[3] >= '0' && n[3] <= '9';
+}
+
+// Key: 1..64 chars of [A-Za-z0-9._-], not starting with '.', and not a Win32
+// reserved device name ("<key>.v1" would otherwise name a device, not a file).
+// Defined inline so the Windows and stub builds cannot drift apart.
+inline bool IsValidProtectedRecordKey(std::string_view key) {
+  if (key.empty() || key.size() > kProtectedKeyMaxLength || key[0] == '.')
+    return false;
+  for (char c : key) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+    if (!ok) return false;
+  }
+  return !IsWin32ReservedDeviceName(key);
+}
 
 // Seams for tests; every empty member uses the real implementation.
 // Overriding these is NOT a security claim and must not be done in production.
@@ -65,7 +91,8 @@ class ProtectedRecordStore {
   // zeroize *out after use.
   ProtectedRecordStatus Get(std::string_view key,
                             std::vector<std::uint8_t>* out) const;
-  // Missing is kOk. Removes an unpublished private temp, then the record.
+  // Missing is kOk. Removes the record first, then any stale temp; an untrusted
+  // temp is reported (kUntrustedFile) but never keeps the record from removal.
   ProtectedRecordStatus Clear(std::string_view key) const;
 
   const std::filesystem::path& root() const { return root_; }

@@ -29,12 +29,30 @@ struct Handle {
   ~Handle() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
 };
 
+// Owns a DPAPI-allocated output blob: zeroized and LocalFree'd on every exit
+// path, including an exception thrown while copying it out (std::bad_alloc).
+struct DpapiBlob {
+  DATA_BLOB b{};
+  DpapiBlob() = default;
+  DpapiBlob(const DpapiBlob&) = delete;
+  DpapiBlob& operator=(const DpapiBlob&) = delete;
+  ~DpapiBlob() {
+    if (b.pbData) {
+      Zeroize(b.pbData, b.cbData);
+      LocalFree(b.pbData);
+    }
+  }
+};
+
 // Key-bound entropy: a ciphertext file copied to another key name will not
-// unprotect. Not a secret; defence in depth only.
+// unprotect. Not a secret; defence in depth only. NTFS is case-insensitive, so
+// keys that differ only in ASCII case name the same file; the entropy folds
+// case so they are also the same record (no kCorrupt on a case-different Get).
 std::vector<std::uint8_t> Entropy(std::string_view key) {
   static constexpr char kPrefix[] = "playden.protected-record.v1:";
   std::vector<std::uint8_t> e(kPrefix, kPrefix + sizeof(kPrefix) - 1);
-  e.insert(e.end(), key.begin(), key.end());
+  for (char c : key)
+    e.push_back(static_cast<std::uint8_t>((c >= 'A' && c <= 'Z') ? c + 32 : c));
   return e;
 }
 
@@ -51,17 +69,6 @@ fs::path RecordPath(const fs::path& root, std::string_view key, bool temp) {
   return root / name;
 }
 }  // namespace
-
-bool IsValidProtectedRecordKey(std::string_view key) {
-  if (key.empty() || key.size() > kProtectedKeyMaxLength || key[0] == '.')
-    return false;
-  for (char c : key) {
-    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                    (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
-    if (!ok) return false;
-  }
-  return true;
-}
 
 const char* ProtectedRecordStatusName(S s) {
   switch (s) {
@@ -102,7 +109,16 @@ ProtectedRecordStore::ProtectedRecordStore(fs::path root, ProtectedRecordHooks h
 fs::path ProtectedRecordStore::DefaultRoot(std::wstring_view app_dir) {
   if (app_dir.empty()) return {};
   for (wchar_t c : app_dir)
-    if (c == L'\\' || c == L'/' || c == L':' || c == L'.') return {};
+    if (c < 0x20 || c == L'\\' || c == L'/' || c == L':' || c == L'.' ||
+        c == L'<' || c == L'>' || c == L'"' || c == L'|' || c == L'?' || c == L'*')
+      return {};
+  if (app_dir.back() == L' ') return {};  // Win32 silently strips trailing spaces
+  {
+    // Reserved device names (CON, NUL, COM1..9, ...) are not directory names.
+    std::string ascii;
+    for (wchar_t c : app_dir) ascii.push_back(c < 0x80 ? static_cast<char>(c) : '_');
+    if (IsWin32ReservedDeviceName(ascii)) return {};
+  }
   wchar_t buf[MAX_PATH * 2];
   const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, ARRAYSIZE(buf));
   if (n == 0 || n >= ARRAYSIZE(buf)) return {};
@@ -150,18 +166,25 @@ S ProtectedRecordStore::Put(std::string_view key,
   DATA_BLOB in{static_cast<DWORD>(plaintext.size()),
                const_cast<BYTE*>(plaintext.data())};
   DATA_BLOB ent{static_cast<DWORD>(entropy.size()), entropy.data()};
-  DATA_BLOB out{};
+  DpapiBlob out;
   if (!CryptProtectData(&in, L"playden-protected-record", &ent, nullptr, nullptr,
-                        CRYPTPROTECT_UI_FORBIDDEN, &out) || !out.pbData)
+                        CRYPTPROTECT_UI_FORBIDDEN, &out.b) || !out.b.pbData)
     return S::kProtectFailed;
-  std::vector<std::uint8_t> cipher(out.pbData, out.pbData + out.cbData);
-  Zeroize(out.pbData, out.cbData);
-  LocalFree(out.pbData);
+  std::vector<std::uint8_t> cipher(out.b.pbData, out.b.pbData + out.b.cbData);
   if (cipher.empty() || cipher.size() > kProtectedCiphertextLimit)
     return S::kProtectFailed;
 
   // Private temp is created (restricted DACL) before any bytes are written.
-  if (!hooks_.create_private_file(temp)) return S::kIoError;
+  if (!hooks_.create_private_file(temp)) {
+    // The helper may have created the file before failing (e.g. its ACL
+    // re-check). A leftover untrusted temp would block every later Put/Clear
+    // for this key, so remove a plain regular file at the temp path.
+    const DWORD a = Attrs(temp);
+    if (!Missing(a) && a != INVALID_FILE_ATTRIBUTES &&
+        !(a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+      DeleteFileW(temp.c_str());
+    return S::kIoError;
+  }
   S result = S::kIoError;
   {
     Handle h;
@@ -179,9 +202,10 @@ S ProtectedRecordStore::Put(std::string_view key,
     }
     ok = ok && FlushFileBuffers(h.h);
     if (ok) {
-      CloseHandle(h.h);
+      // A failed close of a written handle must not be published.
+      const bool closed = CloseHandle(h.h) != 0;
       h.h = INVALID_HANDLE_VALUE;
-      if (hooks_.replace_file(temp, published)) {
+      if (closed && hooks_.replace_file(temp, published)) {
         result = hooks_.is_private_file(published) ? S::kOk : S::kUntrustedFile;
       }
     }
@@ -234,17 +258,14 @@ S ProtectedRecordStore::Get(std::string_view key,
   std::vector<std::uint8_t> entropy = Entropy(key);
   DATA_BLOB in{static_cast<DWORD>(cipher.size()), cipher.data()};
   DATA_BLOB ent{static_cast<DWORD>(entropy.size()), entropy.data()};
-  DATA_BLOB plain{};
+  DpapiBlob plain;  // zeroized + freed even if the copy-out below throws
   if (!CryptUnprotectData(&in, nullptr, &ent, nullptr, nullptr,
-                          CRYPTPROTECT_UI_FORBIDDEN, &plain) || !plain.pbData)
+                          CRYPTPROTECT_UI_FORBIDDEN, &plain.b) || !plain.b.pbData)
     return S::kCorrupt;
-  S status = S::kOk;
-  if (plain.cbData == 0) status = S::kCorrupt;
-  else if (plain.cbData > kProtectedRecordLimit) status = S::kTooLarge;
-  else out->assign(plain.pbData, plain.pbData + plain.cbData);
-  Zeroize(plain.pbData, plain.cbData);
-  LocalFree(plain.pbData);
-  return status;
+  if (plain.b.cbData == 0) return S::kCorrupt;
+  if (plain.b.cbData > kProtectedRecordLimit) return S::kTooLarge;
+  out->assign(plain.b.pbData, plain.b.pbData + plain.b.cbData);
+  return S::kOk;
 }
 
 S ProtectedRecordStore::Clear(std::string_view key) const {
@@ -252,20 +273,29 @@ S ProtectedRecordStore::Clear(std::string_view key) const {
   if (!root_.is_absolute()) return S::kInvalidRoot;
   const fs::path published = RecordPath(root_, key, false);
   const fs::path temp = RecordPath(root_, key, true);
+  // The published record is the secret-bearing file: remove it first, so an
+  // untrusted or undeletable stale temp can never leave it behind. Both are
+  // always attempted; the first problem found is reported.
+  S result = S::kOk;
+  const DWORD attr = Attrs(published);
+  if (!Missing(attr)) {
+    // Never follow reparse points or delete directories.
+    if (attr == INVALID_FILE_ATTRIBUTES ||
+        (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+      result = S::kUntrustedFile;
+    else if (!DeleteFileW(published.c_str()))
+      result = S::kIoError;
+  }
   const DWORD tmp_attr = Attrs(temp);
   if (!Missing(tmp_attr)) {
+    S t = S::kOk;
     if (tmp_attr == INVALID_FILE_ATTRIBUTES || !hooks_.is_private_file(temp))
-      return S::kUntrustedFile;
-    if (!DeleteFileW(temp.c_str())) return S::kIoError;
+      t = S::kUntrustedFile;
+    else if (!DeleteFileW(temp.c_str()))
+      t = S::kIoError;
+    if (result == S::kOk) result = t;
   }
-  const DWORD attr = Attrs(published);
-  if (Missing(attr)) return S::kOk;
-  // Never follow reparse points or delete directories.
-  if (attr == INVALID_FILE_ATTRIBUTES ||
-      (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
-    return S::kUntrustedFile;
-  if (!DeleteFileW(published.c_str())) return S::kIoError;
-  return S::kOk;
+  return result;
 }
 
 }  // namespace playden::windows

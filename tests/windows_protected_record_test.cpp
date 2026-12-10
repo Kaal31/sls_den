@@ -40,6 +40,13 @@ int main() {
   CHECK(!IsValidProtectedRecordKey("a b"));
   CHECK(!IsValidProtectedRecordKey(std::string(65, 'a')));
   CHECK(IsValidProtectedRecordKey(std::string(64, 'a')));
+  // Win32 reserved device names (any case, with or without an extension) must
+  // be rejected: "<key>.v1" would otherwise name a device, not a file.
+  for (const char* k : {"CON", "con", "Prn", "AUX", "nul", "NUL.txt", "con.v1", "COM1", "com9",
+                        "Lpt1", "lpt0", "com0.x", "aux.a.b"})
+    CHECK(!IsValidProtectedRecordKey(k));
+  for (const char* k : {"console", "com", "com10", "lpt", "nu", "xcon", "a.con", "con-1", "com1x"})
+    CHECK(IsValidProtectedRecordKey(k));
   std::puts(g_fail ? "FAILED" : "windows_protected_record_test (stub): ok");
   return g_fail ? 1 : 0;
 }
@@ -91,6 +98,22 @@ static void Suite(const char* label, const fs::path& root, ProtectedRecordHooks 
   CHECK(s.Put("../escape", B("x")) == ProtectedRecordStatus::kInvalidKey);
   CHECK(s.Put(".hidden", B("x")) == ProtectedRecordStatus::kInvalidKey);
   CHECK(s.Get("a\\b", &out) == ProtectedRecordStatus::kInvalidKey);
+  // Win32 reserved device names are invalid keys (never touch the device).
+  for (const char* k : {"CON", "nul", "NUL.txt", "com1", "LPT9", "aux.x"}) {
+    CHECK(s.Put(k, B("x")) == ProtectedRecordStatus::kInvalidKey);
+    CHECK(s.Get(k, &out) == ProtectedRecordStatus::kInvalidKey);
+    CHECK(s.Clear(k) == ProtectedRecordStatus::kInvalidKey);
+  }
+  CHECK(IsValidProtectedRecordKey("console") && IsValidProtectedRecordKey("com10"));
+  // NTFS is case-insensitive: keys differing only in case name the SAME file,
+  // so they must also be the same record (no kCorrupt on a case-different Get,
+  // no silent clobber of a differently-bound record).
+  CHECK(s.Put("Dummy-Case", B("dummy-case-1")) == ProtectedRecordStatus::kOk);
+  CHECK(s.Get("dummy-case", &out) == ProtectedRecordStatus::kOk && out == B("dummy-case-1"));
+  CHECK(s.Put("DUMMY-CASE", B("dummy-case-2")) == ProtectedRecordStatus::kOk);
+  CHECK(s.Get("Dummy-Case", &out) == ProtectedRecordStatus::kOk && out == B("dummy-case-2"));
+  CHECK(s.Clear("dummy-CASE") == ProtectedRecordStatus::kOk);
+  CHECK(s.Get("Dummy-Case", &out) == ProtectedRecordStatus::kNotFound);
   // overwrite
   CHECK(s.Put("dummy-a", B("dummy-second-generation")) == ProtectedRecordStatus::kOk);
   CHECK(s.Get("dummy-a", &out) == ProtectedRecordStatus::kOk && out == B("dummy-second-generation"));
@@ -165,8 +188,23 @@ static void FaultSuite(const fs::path& root) {
   CHECK(s4.Put("dummy-f", B("dummy-new")) == ProtectedRecordStatus::kUntrustedFile);
   CHECK(Slurp(root / "dummy-f.v1") == snap);
   CHECK(Slurp(root / "dummy-f.v1.tmp") == "dummy-untrusted-temp");
+  // Clear must never leave the secret-bearing published record behind just
+  // because a stale temp is untrusted: it deletes the record, still reports
+  // the untrusted temp, and leaves that temp for the operator.
   CHECK(s4.Clear("dummy-f") == ProtectedRecordStatus::kUntrustedFile);
-  CHECK(Slurp(root / "dummy-f.v1") == snap);
+  CHECK(!fs::exists(root / "dummy-f.v1"));
+  CHECK(Slurp(root / "dummy-f.v1.tmp") == "dummy-untrusted-temp");
+  CHECK(ok.Get("dummy-f", &out) == ProtectedRecordStatus::kNotFound);
+  fs::remove(root / "dummy-f.v1.tmp");
+  CHECK(ok.Put("dummy-f", B("dummy-previous-generation")) == ProtectedRecordStatus::kOk);
+  // create_private_file that leaves a file behind then fails must not wedge
+  // the key: no leftover temp afterwards.
+  auto halfmade = h; halfmade.create_private_file = [](const fs::path& p) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc); return false; };
+  ProtectedRecordStore s6(root, halfmade);
+  CHECK(s6.Put("dummy-f", B("dummy-new")) == ProtectedRecordStatus::kIoError);
+  CHECK(!fs::exists(root / "dummy-f.v1.tmp"));
+  CHECK(ok.Get("dummy-f", &out) == ProtectedRecordStatus::kOk && out == B("dummy-previous-generation"));
   // post-publish ACL loss reported
   int calls = 0;
   auto lost = h; lost.is_private_file = [&calls](const fs::path& p) {
@@ -188,6 +226,19 @@ int main() {
   CHECK(dr.empty() || dr.filename() == L"protected-records");
   CHECK(ProtectedRecordStore::DefaultRoot(L"..\\x").empty());
   CHECK(ProtectedRecordStore::DefaultRoot(L"").empty());
+  {
+    // Deterministic LOCALAPPDATA so these checks are not vacuous.
+    SetEnvironmentVariableW(L"LOCALAPPDATA", L"C:\\dummy-local-appdata");
+    CHECK(ProtectedRecordStore::DefaultRoot(L"PlayDen") ==
+          fs::path(L"C:\\dummy-local-appdata\\PlayDen\\protected-records"));
+    for (const wchar_t* bad : {L"CON", L"nul", L"Com1", L"lpt9", L"trail ", L"a<b", L"a>b",
+                               L"a\"b", L"a|b", L"a?b", L"a*b", L"a\x01b", L"x\\y", L"a:b", L".."})
+      CHECK(ProtectedRecordStore::DefaultRoot(bad).empty());
+    SetEnvironmentVariableW(L"LOCALAPPDATA", L"relative\\dir");
+    CHECK(ProtectedRecordStore::DefaultRoot(L"PlayDen").empty());
+    SetEnvironmentVariableW(L"LOCALAPPDATA", nullptr);
+    CHECK(ProtectedRecordStore::DefaultRoot(L"PlayDen").empty());
+  }
 
   // Real ACL helpers if the host supports them (real Windows NTFS).
   const fs::path real = Fresh("real");
