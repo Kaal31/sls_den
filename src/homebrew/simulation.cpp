@@ -4882,11 +4882,33 @@ void Simulation::rebuild_view() {
         const auto games = visible_games();
         // Count independently registered Steam Store titles in the same unified
         // library, but never interpret them as Steam-owned or installed.
+        // A catalog-only registration cannot satisfy an installed, imported,
+        // compatibility, collection or other filter that requires a real Game.
+        // Use the same visibility predicate for the count and the displayed rows.
+        const auto registration_visible=[&](std::uint32_t app,std::string_view name) {
+            const auto id=GameId::Steam(app);
+            if(state_.library.scope!="all" || state_.library.hidden.contains(id))return false;
+            for(const auto* filter:{"installed","genre-adventure","controller-full","compat-playable","empty-fixture"})
+                if(state_.library.filters.contains(filter))return false;
+            return state_.library.query.empty() ||
+                FoldLibraryText(name).find(FoldLibraryText(state_.library.query))!=std::string::npos;
+        };
+        const auto registered_now=std::time(nullptr);
+        const auto cache_status=[&](std::uint32_t app)->std::string {
+            const auto* record=added_game_registry_.Find(app);
+            if(!record || record->source_id.empty())return "No cached metadata";
+            if(registered_now<=0)return "Cached metadata: age unknown";
+            switch(sls::EvaluateFreshness(*record,static_cast<std::uint64_t>(registered_now))) {
+                case sls::MetadataFreshness::kNeverRefreshed:return "Cached metadata: age unknown";
+                case sls::MetadataFreshness::kFresh:return "Cached metadata: fresh";
+                case sls::MetadataFreshness::kStale:return "Cached metadata: stale";
+                case sls::MetadataFreshness::kClockRollback:return "Cached metadata: clock inconsistent";
+            }
+            return "Cached metadata: age unknown";
+        };
         std::size_t added_count=0;
         for(const auto& [appid,name]:manually_added_games_)
-            if(!find_game(state_,GameId::Steam(appid)) &&
-               (state_.library.query.empty() ||
-                FoldLibraryText(name).find(FoldLibraryText(state_.library.query))!=std::string::npos))
+            if(!find_game(state_,GameId::Steam(appid)) && registration_visible(appid,name))
                 ++added_count;
         view_.total_count = games.size()+added_count;
         view_.subtitle = std::to_string(view_.total_count) + " games";
@@ -4936,6 +4958,7 @@ void Simulation::rebuild_view() {
             const bool in_library=find_game(state_,id)!=nullptr;
             if(in_library && std::none_of(games.begin(),games.end(),
                 [&](const Game* game){return game->id==id;}))continue;
+            if(!in_library && !registration_visible(app_id,name))continue;
             if(!state_.library.query.empty()) {
                 const auto needle=FoldLibraryText(state_.library.query);
                 if(FoldLibraryText(name).find(needle)==std::string::npos)continue;
@@ -4945,6 +4968,7 @@ void Simulation::rebuild_view() {
                 added.subtitle="Steam App ID "+std::to_string(app_id)+" · Registered only · Not installed";
                 if(const auto* record=added_game_registry_.Find(app_id);record && !record->source_id.empty())
                     added.subtitle+=" · SLS "+record->source_id;
+                added.subtitle+=" · "+cache_status(app_id);
                 if(state_.badge_enabled[1])added.badge="ADDED";
                 auto& status=row("added-status-"+std::to_string(app_id),RowKind::Action,
                     "Preparation and fixes · "+name,"added-game-status");
@@ -4956,6 +4980,9 @@ void Simulation::rebuild_view() {
             discover.subtitle=diagnostic==added_source_status_.end() ?
                 "Check configured sources for metadata · does not grant install access" :
                 diagnostic->second;
+            // Status is advisory and read-only; rendering does not schedule a
+            // network request, interpret a cache hit as ownership, or change access.
+            if(in_library)discover.subtitle+=" · "+cache_status(app_id);
             auto& remove=row("remove-added-"+std::to_string(app_id),RowKind::Action,
                 "Remove "+name+" from Lua Den","added-game-remove");
             remove.subtitle="Unregister only · Does not delete any installed files";

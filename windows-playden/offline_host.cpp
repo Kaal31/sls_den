@@ -306,6 +306,8 @@ int main(int argc,char** argv){
    fs::create_directories(added_test_dir,added_error);
    fs::remove(added_test_dir/"added-games.txt",added_error);
    fs::remove(added_test_dir/"added-games-v2.txt",added_error);
+   for(const auto* file:{"added-games-v3.txt","added-games-v3.bak","added-games-refresh-v4.txt"})
+     fs::remove(added_test_dir/file,added_error);
    simulation.SetSlsSourcePreferencePath(added_test_dir/"sources.ini");
    if(!simulation.action("focus:steam-catalog-add-620") || !simulation.action("cross")) {
      StartupError("Public result Add Game action failed");return 8;
@@ -354,6 +356,16 @@ setManifestid(620, "123456789")
      StartupError("Store/SLS registration incorrectly authorized a download");return 8;
    }
    Log("Steam catalog -> Add Game -> SLS discovery -> installer authorization boundary passed");
+   // Seed local advisory timestamps for the registration-display fixture.
+   // This does not run provider transport or change install decisions.
+   {
+     playden::sls::AddedGameRegistry registry;
+     if(!registry.Load(added_test_dir) ||
+        !registry.ApplyRefresh(620,discovered.source_id,discovered.metadata,1) ||
+        !registry.Save(added_test_dir)) {
+       StartupError("Unable to seed stale registration cache fixture");return 8;
+     }
+   }
    {
      playden::homebrew::Simulation reader(options.fixtures,{},playden::homebrew::ModelMode::Simulation);
      reader.SetSlsSourcePreferencePath(added_test_dir/"sources.ini");
@@ -366,7 +378,25 @@ setManifestid(620, "123456789")
      if(match==rows.end()){
        StartupError("Manually added game failed to survive UI restart without becoming owned");return 8;
      }
+     if(match->subtitle.find("Cached metadata: stale")==std::string::npos){
+       StartupError("Saved registration cache age is not visible after restart");return 8;
+     }
+     for(const auto* scope:{"installed","favorites","imported","hidden"}){
+       if(!reader.action(std::string("click:rail-")+scope)){
+         StartupError("Library scope was not reachable");return 8;
+       }
+       for(const auto& row:reader.view().rows)
+         if(row.key=="added-game-620" || row.key=="added-discover-620" || row.key=="remove-added-620"){
+           StartupError("Catalog-only registration leaked into a filtered scope");return 8;
+         }
+     }
+     if(!reader.action("click:rail-all") ||
+        std::none_of(reader.view().rows.begin(),reader.view().rows.end(),
+          [](const auto& row){return row.key=="added-game-620";})){
+       StartupError("Catalog-only registration missing after returning to All");return 8;
+     }
    }
+   Log("Registration cache status and filtered library scopes passed");
    // Unregister must not modify real Steam entitlements and must survive restart.
    {
      playden::homebrew::Simulation remover(options.fixtures,{},playden::homebrew::ModelMode::Simulation);
