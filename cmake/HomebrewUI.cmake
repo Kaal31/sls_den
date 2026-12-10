@@ -607,6 +607,11 @@ if(BUILD_TESTING)
     target_compile_features(homebrew_library_model_test PRIVATE cxx_std_20)
     target_link_libraries(homebrew_library_model_test PRIVATE playden_homebrew_model)
     add_test(NAME homebrew_library_model COMMAND homebrew_library_model_test)
+    add_executable(homebrew_registration_removal_test
+        "${CMAKE_SOURCE_DIR}/tests/homebrew_registration_removal_test.cpp")
+    target_compile_features(homebrew_registration_removal_test PRIVATE cxx_std_20)
+    target_link_libraries(homebrew_registration_removal_test PRIVATE playden_homebrew_model)
+    add_test(NAME homebrew_registration_removal COMMAND homebrew_registration_removal_test)
     add_executable(homebrew_uninstall_flow_test "${CMAKE_SOURCE_DIR}/tests/homebrew_uninstall_flow_test.cpp"
         "${CMAKE_SOURCE_DIR}/src/homebrew/uninstall_flow.cpp")
     target_compile_features(homebrew_uninstall_flow_test PRIVATE cxx_std_20)
