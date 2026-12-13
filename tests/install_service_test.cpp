@@ -1485,6 +1485,86 @@ void FailedWriteAfterSetAsideLeavesTheOriginalPathEmpty(const std::filesystem::p
 }
 #endif
 
+// A directory at a preference path is an invalid target, not an unreadable file: it is never moved
+// aside (no "<file>.unreadable-N"), it is left as it is, and the save is refused. No temporary file
+// is left, and the in-memory value is kept (the default-volume choice holds for the session and is
+// reported as not saved). Covers a directory that is there when the service loads and one that
+// appears before a save.
+void CheckDirectoryTargetRefused(const PreferenceRoot& files, InstallService& service) {
+  service.SetDefaultVolume("usb1");
+  service.DismissCompleted(SteamId(70));
+  const auto snapshot = service.Snapshot();
+  CHECK(!snapshot.default_volume_saved);
+  CHECK(snapshot.default_volume_id == "usb1");  // the choice still holds for this session
+  CHECK(snapshot.completed.size() == 1 && snapshot.completed[0].id == SteamId(71));  // 70 stays dismissed in memory
+  for (const auto& path : {files.DefaultVolume(), files.Dismissed()}) {
+    CHECK(std::filesystem::is_directory(path));
+    CHECK(std::filesystem::is_directory(path / "keep"));  // its content is untouched
+    CHECK(AsidesOf(path).empty());
+    CHECK(!std::filesystem::exists(path.string() + ".tmp"));
+  }
+}
+
+void MakeDirectoryTarget(const std::filesystem::path& path) {
+  std::error_code error;
+  std::filesystem::remove(path, error);
+  std::filesystem::create_directories(path / "keep");
+}
+
+void DirectoryAtPreferencePathsAtLoadIsRefused(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  MakeDirectoryTarget(files.DefaultVolume());
+  MakeDirectoryTarget(files.Dismissed());
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  CHECK(service.Snapshot().default_volume_id == "internal");
+  CheckDirectoryTargetRefused(files, service);
+  // Still refused on a later save, and still nothing moved.
+  service.SetDefaultVolume("m2");
+  service.DismissCompleted(SteamId(71));
+  CHECK(!service.Snapshot().default_volume_saved);
+  CHECK(service.Snapshot().default_volume_id == "m2");
+  CHECK(AsidesOf(files.DefaultVolume()).empty() && AsidesOf(files.Dismissed()).empty());
+  CHECK(std::filesystem::is_directory(files.DefaultVolume() / "keep") && std::filesystem::is_directory(files.Dismissed() / "keep"));
+}
+
+void DirectoryAtPreferencePathsBeforeSaveIsRefused(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  // Loaded with no preference files; the directories appear afterwards.
+  MakeDirectoryTarget(files.DefaultVolume());
+  MakeDirectoryTarget(files.Dismissed());
+  CheckDirectoryTargetRefused(files, service);
+}
+
+#ifndef _WIN32
+// A symbolic link that points to a directory is judged by what it points to (stat follows it), so
+// it is an invalid target too: neither the link nor the directory it points to is moved or changed.
+void SymlinkToDirectoryAtPreferencePathsIsRefused(const std::filesystem::path& base) {
+  PreferenceRoot files(base);
+  const auto elsewhere = files.primary / "elsewhere";
+  std::filesystem::create_directories(elsewhere / "keep");
+  std::filesystem::create_directory_symlink(elsewhere, files.DefaultVolume());
+  std::filesystem::create_directory_symlink(elsewhere, files.Dismissed());
+  Sessions sessions;
+  Runner runner(sessions);
+  InstallService service(runner, files.volumes);
+  service.SetDefaultVolume("usb1");
+  service.DismissCompleted(SteamId(70));
+  CHECK(!service.Snapshot().default_volume_saved);
+  CHECK(service.Snapshot().default_volume_id == "usb1");
+  for (const auto& path : {files.DefaultVolume(), files.Dismissed()}) {
+    CHECK(std::filesystem::is_symlink(std::filesystem::symlink_status(path)));
+    CHECK(AsidesOf(path).empty());
+    CHECK(!std::filesystem::exists(path.string() + ".tmp"));
+  }
+  CHECK(std::filesystem::is_directory(elsewhere / "keep"));
+}
+#endif
+
 // A file that opens is read; content the loader does not understand is not "unreadable", so the
 // next save replaces it as before and no aside is made.
 void MalformedButReadablePreferencesAreReplaced(const std::filesystem::path& base) {
@@ -1532,6 +1612,11 @@ int main() {
 #endif
 #ifndef _WIN32
   FailedWriteAfterSetAsideLeavesTheOriginalPathEmpty(std::filesystem::temp_directory_path() / ("playden-preference-aside-fail-" + std::to_string(::getpid())));
+#endif
+  DirectoryAtPreferencePathsAtLoadIsRefused(std::filesystem::temp_directory_path() / ("playden-preference-dir-load-" + std::to_string(::getpid())));
+  DirectoryAtPreferencePathsBeforeSaveIsRefused(std::filesystem::temp_directory_path() / ("playden-preference-dir-save-" + std::to_string(::getpid())));
+#ifndef _WIN32
+  SymlinkToDirectoryAtPreferencePathsIsRefused(std::filesystem::temp_directory_path() / ("playden-preference-dir-link-" + std::to_string(::getpid())));
 #endif
   MalformedButReadablePreferencesAreReplaced(std::filesystem::temp_directory_path() / ("playden-preference-malformed-" + std::to_string(::getpid())));
 #ifndef _WIN32

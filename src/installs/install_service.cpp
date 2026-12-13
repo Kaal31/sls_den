@@ -180,6 +180,14 @@ bool FlushToDisk(FILE* file) {
 #endif
 }
 
+// A directory (or a symbolic link to one: stat follows links) at a preference path is an invalid
+// target, not an unreadable file. It is never moved aside and never replaced; the save is refused
+// and the directory is left as it is.
+bool IsDirectoryTarget(const std::string& path) {
+  struct stat info {};
+  return stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
+}
+
 // A saved file that exists but could not be opened was loaded as empty (or as the default). Saving
 // over it would erase what it still holds, so it is moved aside (and kept, never removed) as
 // "<path>.unreadable-N" before the first save writes a new one. False means it could not be moved
@@ -188,6 +196,7 @@ bool FlushToDisk(FILE* file) {
 // when it was loaded: its content was never seen, so it is kept aside even if it opens now. The
 // flag is cleared once the file is kept or gone.
 bool KeepUnreadableFile(const std::string& path, bool* unreadable_at_load = nullptr) {
+  if (unreadable_at_load && IsDirectoryTarget(path)) return false;  // invalid target: refuse, do not move
   errno = 0;
   if (FILE* file = std::fopen(path.c_str(), "r")) {
     std::fclose(file);
@@ -400,14 +409,16 @@ void InstallService::Scan() {
     while (std::fgets(rest, sizeof(rest), file)) {
     }
     if (std::ferror(file)) {
-      default_volume_file_unreadable_ = true;
+      // A directory reads with an error; it is an invalid target, not an unreadable file.
+      default_volume_file_unreadable_ = !IsDirectoryTarget(primary + "/" + kDefaultVolume);
     } else if (got) {
       const std::string id(line, std::strcspn(line, "\r\n"));
       if (const auto* volume = FindVolume(id); volume && volume->available) default_volume_id_ = id;
     }
     std::fclose(file);
   } else if (errno != ENOENT) {
-    default_volume_file_unreadable_ = true;  // kept aside by the first save, not overwritten
+    // kept aside by the first save, not overwritten; a directory is an invalid target instead
+    default_volume_file_unreadable_ = !IsDirectoryTarget(primary + "/" + kDefaultVolume);
   }
   for (const auto& entry : entries) {
     const auto* volume = FindVolume(entry.volume_id);
@@ -472,11 +483,13 @@ void InstallService::Scan() {
     // next save.
     if (std::ferror(file)) {
       dismissed_.clear();
-      dismissed_file_unreadable_ = true;
+      // A directory reads with an error; it is an invalid target, not an unreadable file.
+      dismissed_file_unreadable_ = !IsDirectoryTarget(primary + "/" + kDismissed);
     }
     std::fclose(file);
   } else if (errno != ENOENT) {
-    dismissed_file_unreadable_ = true;  // kept aside by the first save, not overwritten
+    // kept aside by the first save, not overwritten; a directory is an invalid target instead
+    dismissed_file_unreadable_ = !IsDirectoryTarget(primary + "/" + kDismissed);
   }
   ++revision_;
 }
