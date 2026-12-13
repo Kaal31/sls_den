@@ -23,3 +23,11 @@ Commit `0fe6257` on `task/025-preference-unreadable-recovery` (PR #19).
 - **Registry limitation:** the job registry does not yet remember "unreadable at load" (a registry that could not be opened at start but opens again before the next save is replaced by that save). This is a separate change and is not implemented here.
 - Side effect: on POSIX a directory at a preference path reads with an error, so it now counts as unreadable at load and the next save tries to move it aside.
 - Tests: g++ 14 plain and ASan/UBSan pass. mingw-w64 under Wine: preference tests pass; the full `install_service_test` stops at the same pre-existing failures as the 024 base, nothing new.
+
+## Review follow-up 2 (DECISIONS 2026-12-13)
+Commit `884fecb` on `task/025-preference-unreadable-recovery` (PR #19).
+
+- A directory at `.playden-default-volume` or `.playden-downloads-dismissed` is now an invalid target, not an unreadable file. It is not flagged as unreadable at load and is never moved aside. The save is refused, the directory is left as it is, no `<file>.unreadable-N` or `.tmp` is created, and the in-memory value is kept (`default_volume_saved` is false). This holds when the directory is there at load and when it appears before a save, on POSIX and Windows.
+- Detection uses `stat`, which follows symbolic links, so a link to a directory is refused the same way; neither the link nor its target is moved or changed. A dangling link is not a directory and follows the existing unreadable-file rules. The registry does not pass the flag, so it is unchanged.
+- Tests (failed before the change): `DirectoryAtPreferencePathsAtLoadIsRefused`, `DirectoryAtPreferencePathsBeforeSaveIsRefused`, and POSIX `SymlinkToDirectoryAtPreferencePathsIsRefused`.
+- Results: g++ 14 plain and ASan/UBSan pass. mingw-w64 under Wine: the preference tests pass; the full test stops at the same pre-existing failure, and a non-fatal comparison against the 024 base shows the same failures on both, nothing new.
