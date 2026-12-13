@@ -245,6 +245,10 @@ class InstallService {
   std::vector<InstallVolume> volumes_;
   std::string default_volume_id_;
   bool default_volume_saved_ = true;
+  // A preference file that existed but could not be opened when it was loaded: the first save keeps
+  // it aside ("<file>.unreadable-N") instead of replacing it.
+  bool default_volume_file_unreadable_ = false;
+  bool dismissed_file_unreadable_ = false;
   std::mutex mutex_;
   std::condition_variable wake_;
   std::deque<Job> jobs_;
