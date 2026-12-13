@@ -1,3 +1,0 @@
-# 029: Reconcile public build display and optional record proposal
-
-Review PR #21 against 75b959b on windows-preview-test and DECISIONS-2026-12-13.md. Separate the already integrated read-only public metadata portion from the proposed installed-record changes. Review the record parser and tests in isolation using synthetic records only, report compatibility and integrity limitations, and provide a docs-only recommendation on whether exact installed build identity can be established. No changes to installer, acquisition, content access, entitlement, provider networking, shared UI or workflows. Do not independently merge. Report questions and actual test results.
