@@ -14,6 +14,17 @@ AppDetails DetailsFromAppInfo(std::uint32_t id, const std::string& buffer,
     return details;
   }
   details.available = true;
+  // A conflicting or unusable public entry is unknown, not the last entry.
+  std::optional<std::uint64_t> public_build;
+  for (const auto& branch : app->branches) {
+    if (branch.first != "public") continue;
+    if (branch.second == 0 || (public_build && *public_build != branch.second)) {
+      public_build.reset();
+      break;
+    }
+    public_build = branch.second;
+  }
+  if (public_build) details.latest_build = BranchBuild{"public", std::to_string(*public_build)};
   std::vector<DepotInfo> depots;
   std::string reason;
   const std::set<std::uint32_t> owned{id};

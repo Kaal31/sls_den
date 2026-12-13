@@ -26,6 +26,12 @@ struct LaunchOption {
   std::string description;
 };
 
+// Read-only public build observation. Never used to select content.
+struct BranchBuild {
+  std::string branch;
+  std::string build_id;
+};
+
 // What a game's Steam app info says about installing it on this console.
 struct AppDetails {
   GameId id;
@@ -39,6 +45,7 @@ struct AppDetails {
   // No option was for the public branch, so `launches` are every branch's: Steam doesn't say
   // which program starts the game.
   bool launches_any_branch = false;
+  std::optional<BranchBuild> latest_build;  // Last observed public branch, not an installed version.
 };
 
 // Runs on the service worker; may block on the network.

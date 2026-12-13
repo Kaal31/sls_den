@@ -1921,6 +1921,9 @@ void Controller::TickAppDetails() {
   }
   for (const auto& details : app_details_->Pump(8)) {
     if (details.account_generation != generation) continue;
+    model_.UpdatePublicBuildObservation(details.id, generation,
+        details.available && details.latest_build && details.latest_build->branch == "public"
+            ? std::optional<std::string>(details.latest_build->build_id) : std::nullopt);
     if (details.available) {
       model_.UpdateAppDetails(details.id, details.download_bytes, details.install_bytes, details.windows_installable);
       if (details.launches_any_branch) launches_any_branch_.insert(details.id);

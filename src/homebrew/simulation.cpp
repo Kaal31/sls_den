@@ -2437,6 +2437,7 @@ void Simulation::leave_steam_sign_in() {
 
 void Simulation::clear_account_specific_state() {
     ++state_.account_generation;
+    public_build_observations_.clear();
     state_.account().challenge_url.clear();
     state_.account().challenge_expiry = 0;
     state_.account().last_sync = 0;
@@ -2607,6 +2608,21 @@ bool Simulation::UpdateAppDetails(GameId id, std::optional<std::uint64_t> downlo
     game->install_bytes = install_bytes;
     game->windows_installable = windows_installable;
     apply_live_volume_usage();
+    rebuild_view();
+    return true;
+}
+
+bool Simulation::UpdatePublicBuildObservation(GameId id, std::uint64_t generation,
+                                              std::optional<std::string> build) {
+    if (!live() || generation != state_.account_generation || !id.steam_app() ||
+        state_.account().authentication != AuthState::SignedIn || !find_game(state_, id)) return false;
+    if (build && !build->empty() && build->size() <= 20 &&
+        std::all_of(build->begin(), build->end(), [](char ch){return ch >= '0' && ch <= '9';}) &&
+        std::any_of(build->begin(), build->end(), [](char ch){return ch != '0';})) {
+        public_build_observations_[id] = std::move(*build);
+    } else {
+        public_build_observations_.erase(id);
+    }
     rebuild_view();
     return true;
 }
@@ -5104,6 +5120,17 @@ void Simulation::rebuild_view() {
             primary.enabled = true;
         }
         if (live() && game) {
+            // Advisory information only. Cached app details have no time-based
+            // refresh guarantee; never label this an available update.
+            if (game->id.steam_app() && state_.account().authentication == AuthState::SignedIn) {
+                const auto observed = public_build_observations_.find(game->id);
+                if (observed != public_build_observations_.end()) {
+                    auto& build = row("details-public-build", RowKind::Status, "Last observed public build", "");
+                    build.value = observed->second;
+                    build.subtitle = "Installed build not compared";
+                    build.enabled = false;
+                }
+            }
             // Real install state: an install job, a finished install, or what Steam allows.
             const auto* job = find_job(state_, ToKey(game->id));
             if (installed) {

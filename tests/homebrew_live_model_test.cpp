@@ -1315,6 +1315,25 @@ void live_setup_asks_for_a_steam_program(const std::filesystem::path& base) {
     check(model.view().surface == "steam-programs", "steam program: the sheet opens over the game's page");
 }
 
+void public_build_is_display_only(const std::filesystem::path& base) {
+    auto model = make_live(base);
+    model.UpdateAccount({AuthState::SignedIn, "account", "Owner", {}, {}, false});
+    playden::GameSummary game;
+    game.id = SteamId(910001);
+    game.title = "Synthetic public build";
+    check(model.UpdateLibrary({{game}, false, {}, false, true, 100}), "build: library delivered");
+    check(model.action("details:910001"), "build: open details");
+    const auto generation = model.state().account_generation;
+    check(model.UpdatePublicBuildObservation(game.id, generation, std::string("9001")), "build: observation delivered");
+    const auto* row = find_view_row(model, "details-public-build");
+    check(row && row->value == "9001" && !row->enabled && row->action.empty(), "build: informational row only");
+    check(!model.UpdatePublicBuildObservation(game.id, generation + 1, std::string("9002")), "build: reject wrong generation");
+    check(find_view_row(model, "details-public-build")->value == "9001", "build: previous observation retained");
+    check(model.UpdatePublicBuildObservation(game.id, generation, std::string("invalid")), "build: malformed observation processed");
+    check(!find_view_row(model, "details-public-build"), "build: malformed observation not displayed");
+    check(model.TakeInstallRequests().empty(), "build: no install request");
+}
+
 } // namespace
 
 int main() {
@@ -1338,6 +1357,7 @@ int main() {
     live_dispatches_bounded_service_effects_and_replaces_challenges(base);
     failed_signout_preserves_account_until_external_clear(base);
     account_commands_dispatch_refresh_and_switch_barriers(base);
+    public_build_is_display_only(base);
     live_self_update(base);
     live_kit_install(base / "kit");
 

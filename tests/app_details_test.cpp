@@ -240,7 +240,22 @@ void OtherBranchOptionsAreCandidates() {
          dragonwilds.launches[1].executable == "Aqua-Coyote.exe");
 }
 
+void PublicBuildObservationIsAdvisory() {
+  const auto info = [](const std::string& branches) {
+    return std::string(R"("appinfo" { "appid" "440" "common" { "name" "Synthetic" "type" "game" })") +
+           R"("depots" { )" + branches + " } }";
+  };
+  const auto details = DetailsFromAppInfo(440, info(R"("branches" { "public" { "buildid" "9001" } "beta" { "buildid" "9002" } })"));
+  assert(details.latest_build && details.latest_build->branch == "public" && details.latest_build->build_id == "9001");
+  assert(!DetailsFromAppInfo(440, info("")).latest_build);
+  assert(!DetailsFromAppInfo(440, info(R"("branches" { "beta" { "buildid" "5" } })")).latest_build);
+  assert(!DetailsFromAppInfo(440, info(R"("branches" { "public" { "buildid" "0" } })")).latest_build);
+  assert(!DetailsFromAppInfo(440, info(R"("branches" { "public" { "buildid" "invalid" } })")).latest_build);
+  assert(!DetailsFromAppInfo(440, "not vdf {").latest_build);
+}
+
 int main() {
+  PublicBuildObservationIsAdvisory();
   SizesCountOnlyLicensedDepots();
   RequestsAreDeduplicatedPerGeneration();
   NewGenerationDropsResultsAndRefetches();

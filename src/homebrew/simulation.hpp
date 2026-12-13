@@ -852,6 +852,9 @@ public:
     // Live mode: Steam app-info estimates for one game (download/install size, installability).
     bool UpdateAppDetails(GameId id, std::optional<std::uint64_t> download_bytes,
                           std::optional<std::uint64_t> install_bytes, std::optional<bool> windows_installable);
+    // Display-only observation from existing app details; never triggers an install.
+    bool UpdatePublicBuildObservation(GameId id, std::uint64_t generation,
+                                      std::optional<std::string> build);
     // Live mode: the Steam store's description, genres and controller support for one game;
     // kept across library refreshes.
     void UpdateStoreDetails(GameId id, std::string description, std::vector<std::string> genres,
@@ -1042,6 +1045,7 @@ private:
     std::string installed_message_;  // the list's note when a confirmed uninstall could not start
     bool rebuilding_overlay_ = false;  // rebuild_view is building the screen under an open sheet
     struct StoreFacts { std::string description; std::vector<std::string> genres; std::string controller_support; };
+    std::map<GameId, std::string> public_build_observations_; // cleared on account changes
     std::map<GameId, StoreFacts> store_facts_;  // live: from the Steam store, applied over library refreshes
     std::vector<GameId> ready_prompts_;  // games to announce as ready to play, oldest first
     // settings_game: a game whose refusal Game settings can get past; the dialog offers it.
