@@ -1,5 +1,6 @@
 #pragma once
 
+#include "installs/installed_build.h"
 #include "library/model.h"
 #include "steam/download_rate.h"
 
@@ -80,6 +81,11 @@ struct InstalledGame {
   std::string volume_id;
   bool available = true;  // false while the game's volume, or its folder on that volume, is missing
   std::int64_t finished_at = 0;  // Unix seconds the install finished (its record's time); 0 unknown
+  // The build an existing install record names (installs/installed_build.h), read-only: set when the
+  // service lists an install from its record at start (and in Adopt), never written by the service.
+  // Absent means unknown, and is what every record that predates the member, imports, other stores and
+  // anything unreadable gives. A game that finishes installing in this run stays absent until the next start.
+  std::optional<InstalledBuild> build;
 };
 
 // A recent finished download that Downloads lists after the queue until the player dismisses it.
